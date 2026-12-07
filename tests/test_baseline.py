@@ -94,4 +94,4 @@ def test_q2_irr_with_explicit_rebalance_threshold():
         inflow_value=inflows["value"],
         inflow_frequency=inflows["frequency"],
     )
-    assert metrics["Yearly IRR Q2"] == pytest.approx(0.11418170336172273, rel=1e-12)
+    assert metrics["Yearly IRR Q2"] == pytest.approx(0.11416056237280305, rel=1e-12)

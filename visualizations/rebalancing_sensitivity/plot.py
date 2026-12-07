@@ -1,4 +1,4 @@
-"""Compare baseline IRR quartiles across rebalancing thresholds.
+"""Compare baseline IRR quartiles and max drawdown across rebalancing thresholds.
 
 Run from the repository root with ``python -m
 visualizations.rebalancing_sensitivity.plot``. Outputs are written beside this
@@ -139,11 +139,12 @@ def _collect_results(
                     "rebalance_threshold": threshold,
                     "path": path_name,
                     **dict(zip(QUARTILE_COLUMNS, quartiles)),
+                    "Max Drawdown": float(metrics["Max Drawdown"]),
                 }
             )
     return pd.DataFrame(
         rows,
-        columns=["rebalance_threshold", "path", *QUARTILE_COLUMNS],
+        columns=["rebalance_threshold", "path", *QUARTILE_COLUMNS, "Max Drawdown"],
     )
 
 
@@ -196,6 +197,57 @@ def _save_plot(results: pd.DataFrame) -> Path:
         plt.close(fig)
 
 
+def _save_drawdown_plot(results: pd.DataFrame) -> Path:
+    """Save gross and net max drawdown as grouped bars per rebalance threshold."""
+    table = results.pivot(
+        index="rebalance_threshold", columns="path", values="Max Drawdown"
+    ).sort_index()
+    if not np.isfinite(table[["gross", "net"]].to_numpy(dtype=float)).all():
+        raise ValueError("Cannot plot non-finite max drawdown values")
+
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+    try:
+        positions = np.arange(len(table))
+        width = 0.4
+        for offset, path_name, label in (
+            (-width / 2, "gross", "Gross / no drag"),
+            (width / 2, "net", "Net / drag-adjusted"),
+        ):
+            bars = ax.bar(
+                positions + offset,
+                table[path_name],
+                width,
+                label=label,
+                edgecolor="white",
+                linewidth=1,
+            )
+            ax.bar_label(
+                bars,
+                labels=[f"{value:.2%}" for value in table[path_name]],
+                rotation=90,
+                padding=3,
+                fontsize=8,
+            )
+
+        ax.set_title("Maximum Drawdown by Rebalance Threshold")
+        ax.set_xlabel("Rebalance threshold (maximum absolute asset-weight drift)")
+        ax.set_ylabel("Maximum drawdown")
+        ax.set_xticks(positions, [f"{value:g}" for value in table.index])
+        ax.yaxis.set_major_formatter(PercentFormatter(xmax=1.0))
+        ax.axhline(0, color="black", linewidth=0.8)
+        # Bars hang below zero; leave room underneath for their value labels.
+        ax.set_ylim(min(float(table.min().min()) * 1.2, -0.01), 0)
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.set_axisbelow(True)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncols=2, frameon=False)
+        fig.tight_layout()
+        output = REBALANCING_DIR / "max_drawdown_vs_rebalance_threshold.png"
+        fig.savefig(output, dpi=150)
+        return output
+    finally:
+        plt.close(fig)
+
+
 def main() -> None:
     """Run the configured threshold sweep and write its table and plots."""
     sensitivity_settings = load_sensitivity_settings()
@@ -219,6 +271,7 @@ def main() -> None:
     plot = _save_plot(results)
     print(f"Saved {len(results)} rows to {RESULTS_PATH}")
     print(f"Saved plot to {plot}")
+    print(f"Saved plot to {_save_drawdown_plot(results)}")
 
 
 if __name__ == "__main__":

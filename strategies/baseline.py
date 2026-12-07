@@ -21,7 +21,7 @@ _WEIGHT_TOLERANCE = 1e-9
 @dataclass(frozen=True)
 class _Config:
     start_year: int; end_year: int; tickers: tuple[str, str]; weights: np.ndarray
-    rebalance_frequency: str; threshold: float; inflow_frequency: str; inflow_value: float
+    rebalance_frequency: str; threshold: float; inflow_frequency: str; inflow_value: float; dividend_pay_lag: int
 
 def load_settings(config_path: Path | str = SETTINGS_PATH) -> dict[str, Any]:
     """Safely read a YAML mapping."""
@@ -54,7 +54,9 @@ def _validate_config(s: dict[str, Any], rebalance_threshold: float | None = None
     weights = np.array([_number(baseline.get("us_equities_weight"), "equity weight"), _number(baseline.get("us_bonds_weight"), "bond weight")])
     if np.any(weights < 0) or not np.isclose(weights.sum(), 1, atol=_WEIGHT_TOLERANCE, rtol=0): raise ValueError(f"Baseline weights must be non-negative and sum to 1.0 within {_WEIGHT_TOLERANCE}")
     threshold = baseline.get("rebalance_threshold") if rebalance_threshold is None else rebalance_threshold
-    return _Config(start, end, (tickers[0].strip(), tickers[1].strip()), weights, _frequency(baseline.get("rebalance_frequency"), "rebalance frequency"), _number(threshold, "rebalance threshold", True), _frequency(inflows.get("frequency"), "inflow frequency"), _number(inflows.get("value"), "inflow value", True))
+    pay_lag = baseline.get("dividend_pay_lag_days", 1)
+    if isinstance(pay_lag, bool) or not isinstance(pay_lag, int) or pay_lag < 0: raise ValueError("dividend_pay_lag_days must be a non-negative integer")
+    return _Config(start, end, (tickers[0].strip(), tickers[1].strip()), weights, _frequency(baseline.get("rebalance_frequency"), "rebalance frequency"), _number(threshold, "rebalance threshold", True), _frequency(inflows.get("frequency"), "inflow frequency"), _number(inflows.get("value"), "inflow value", True), pay_lag)
 
 def _tax_profile(path: Path | str) -> TaxProfile:
     s = load_settings(path).get("us_investor_settings")
@@ -134,21 +136,27 @@ def _sell(shares, cash, prices, targets, lots, date, profile):
 
 def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: TaxProfile | None) -> pd.Series:
     dates = prices.index; rebalances, inflows = set(eligible_dates(dates, cfg.rebalance_frequency)), set(eligible_dates(dates, cfg.inflow_frequency)); shares = np.zeros(2); cash = 0.; lots = [[], []] if profile else None; history=[]
-    for date, row in prices.iterrows():
+    pending: dict[int, list[tuple[int, float]]] = {}  # pay-date position -> (asset, post-tax amount)
+    for position, (date, row) in enumerate(prices.iterrows()):
         price = row.to_numpy(float)
+        # Entitlement is fixed on the ex-date, from the shares held before that day's trades.
         if date in dividends.index:
             for i, dividend in enumerate(dividends.loc[date].to_numpy(float)):
                 gross = shares[i]*dividend
                 if gross > 0:
                     post = calculate_dividend_tax({"dividend_amount":gross, "is_qualified":True, "is_foreign":False, "foreign_withholding_rate":0., "tax_profile":profile})[1] if profile else gross
-                    qty=post/price[i]; shares[i]+=qty
-                    if lots is not None: lots[i].append({"shares":qty,"basis":post,"date":date})
+                    pending.setdefault(position + cfg.dividend_pay_lag, []).append((i, post))
+        for i, amount in pending.pop(position, []):
+            qty=amount/price[i]; shares[i]+=qty
+            if lots is not None: lots[i].append({"shares":qty,"basis":amount,"date":date})
         if date in inflows: cash = _buy(shares, cash+cfg.inflow_value, price, cfg.weights, lots, date, profile is not None)
         total = cash + float(shares @ price); actual = shares*price/total if total else cfg.weights
         if date in rebalances and np.max(np.abs(actual-cfg.weights)) >= cfg.threshold:
             targets=total*cfg.weights; cash=_sell(shares,cash,price,targets,lots,date,profile); deficits=np.maximum(targets-shares*price,0.)
             if cash > 0 and deficits.sum() > 0: cash=_buy(shares,cash,price,deficits/deficits.sum(),lots,date,profile is not None)
-        history.append(cash+float(shares@price))
+        # Declared but unpaid dividends are owned (so they count in value) but cannot be traded yet.
+        receivable = sum(amount for payments in pending.values() for _, amount in payments)
+        history.append(cash+receivable+float(shares@price))
     return pd.Series(history,index=dates,dtype=float,name="net_portfolio_value" if profile else "gross_portfolio_value")
 
 def simulate_baseline(config_path: Path | str = SETTINGS_PATH, drag_config_path: Path | str = DRAG_SETTINGS_PATH, *, rebalance_threshold: float | None = None, market_data: pd.DataFrame | None = None, dividends: pd.DataFrame | None = None) -> tuple[pd.Series, pd.Series]:
