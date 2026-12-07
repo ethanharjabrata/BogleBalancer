@@ -1,5 +1,5 @@
 timeframe:
-  start_year: 2000
+  start_year: 1995
   end_year: 2025
 inflows:
   frequency: "monthly"
@@ -17,3 +17,4 @@ baseline:
   rebalance_frequency: "quarterly"
   # Minimum portfolio drift at which the rebalance will happen
   rebalance_threshold: 0.05
+
