@@ -23,6 +23,27 @@ class _Config:
     start_year: int; end_year: int; tickers: tuple[str, str]; weights: np.ndarray
     rebalance_frequency: str; threshold: float; inflow_frequency: str; inflow_value: float; dividend_pay_lag: int
 
+@dataclass(frozen=True)
+class Holdings:
+    """Position at the last simulated date, with the value history that produced it.
+
+    ``receivable`` is declared but unpaid dividend cash (already counted in the history,
+    not yet reinvested). ``last_rebalance`` is the number of calendar months since the last rebalance,
+    counting that month and the ``as_of`` month; the initial purchase counts as a rebalance. After a
+    12-month warm-up with no later rebalance it is 12.
+    """
+    as_of: pd.Timestamp; shares: pd.Series; values: pd.Series; cash: float; receivable: float; last_rebalance: int; history: pd.Series
+
+    @property
+    def total_value(self) -> float:
+        """Equals the last value of ``history``."""
+        return float(self.cash + self.receivable + self.values.sum())
+
+    @property
+    def tradable_weights(self) -> pd.Series:
+        """Asset weights over tradable value (cash and shares, excluding receivable), as used by the drift check."""
+        return self.values / (self.cash + self.values.sum())
+
 def load_settings(config_path: Path | str = SETTINGS_PATH) -> dict[str, Any]:
     """Safely read a YAML mapping."""
     try:
@@ -134,8 +155,8 @@ def _sell(shares, cash, prices, targets, lots, date, profile):
         shares[i] -= qty; cash += max(0., gross-fee-tax)
     return cash
 
-def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: TaxProfile | None) -> pd.Series:
-    dates = prices.index; rebalances, inflows = set(eligible_dates(dates, cfg.rebalance_frequency)), set(eligible_dates(dates, cfg.inflow_frequency)); shares = np.zeros(2); cash = 0.; lots = [[], []] if profile else None; history=[]
+def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: TaxProfile | None) -> tuple[pd.Series, Holdings]:
+    dates = prices.index; rebalances, inflows = set(eligible_dates(dates, cfg.rebalance_frequency)), set(eligible_dates(dates, cfg.inflow_frequency)); shares = np.zeros(2); cash = 0.; lots = [[], []] if profile else None; history=[]; rebalance_date = dates[0]  # the initial purchase
     pending: dict[int, list[tuple[int, float]]] = {}  # pay-date position -> (asset, post-tax amount)
     for position, (date, row) in enumerate(prices.iterrows()):
         price = row.to_numpy(float)
@@ -154,15 +175,36 @@ def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: T
         if date in rebalances and np.max(np.abs(actual-cfg.weights)) >= cfg.threshold:
             targets=total*cfg.weights; cash=_sell(shares,cash,price,targets,lots,date,profile); deficits=np.maximum(targets-shares*price,0.)
             if cash > 0 and deficits.sum() > 0: cash=_buy(shares,cash,price,deficits/deficits.sum(),lots,date,profile is not None)
+            rebalance_date = date
         # Declared but unpaid dividends are owned (so they count in value) but cannot be traded yet.
         receivable = sum(amount for payments in pending.values() for _, amount in payments)
         history.append(cash+receivable+float(shares@price))
-    return pd.Series(history,index=dates,dtype=float,name="net_portfolio_value" if profile else "gross_portfolio_value")
+    receivable = sum(amount for payments in pending.values() for _, amount in payments)
+    tickers = list(cfg.tickers)
+    last_rebalance = 12*(dates[-1].year - rebalance_date.year) + dates[-1].month - rebalance_date.month + 1
+    series = pd.Series(history,index=dates,dtype=float,name="net_portfolio_value" if profile else "gross_portfolio_value")
+    holdings = Holdings(pd.Timestamp(dates[-1]), pd.Series(shares,index=tickers,dtype=float), pd.Series(shares*price,index=tickers,dtype=float), float(cash), float(receivable), last_rebalance, series)
+    return series, holdings
+
+def _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends):
+    cfg = _validate_config(load_settings(config_path), rebalance_threshold); profile = _tax_profile(drag_config_path)
+    prices, events = load_market_data(cfg.tickers,cfg.start_year,cfg.end_year) if market_data is None else (_clean_prices(market_data,cfg.tickers),_clean_dividends(dividends,cfg.tickers))
+    return cfg, profile, prices, events
 
 def simulate_baseline(config_path: Path | str = SETTINGS_PATH, drag_config_path: Path | str = DRAG_SETTINGS_PATH, *, rebalance_threshold: float | None = None, market_data: pd.DataFrame | None = None, dividends: pd.DataFrame | None = None) -> tuple[pd.Series, pd.Series]:
     """Return independent float-valued gross/net histories indexed by trading date."""
-    cfg = _validate_config(load_settings(config_path), rebalance_threshold); profile = _tax_profile(drag_config_path)
-    prices, events = load_market_data(cfg.tickers,cfg.start_year,cfg.end_year) if market_data is None else (_clean_prices(market_data,cfg.tickers),_clean_dividends(dividends,cfg.tickers))
-    gross, net = _run(prices,events,cfg,None), _run(prices,events,cfg,profile)
+    cfg, profile, prices, events = _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends)
+    gross, _ = _run(prices,events,cfg,None); net, _ = _run(prices,events,cfg,profile)
     if gross.empty or net.empty or gross.isna().any() or net.isna().any(): raise ValueError("Simulation produced an invalid empty or missing history")
     return gross, net
+
+def simulate_net_holdings(config_path: Path | str = SETTINGS_PATH, drag_config_path: Path | str = DRAG_SETTINGS_PATH, *, rebalance_threshold: float | None = None, market_data: pd.DataFrame | None = None, dividends: pd.DataFrame | None = None) -> Holdings:
+    """Return the net-of-tax holdings at the last date, using the same inputs and net simulation as ``simulate_baseline``.
+
+    The RL agent's validation and test episodes start from these holdings, taken at the end of warm-up. Accepts the same inputs as
+    ``simulate_baseline``; the returned ``history`` is identical to its net history.
+    """
+    cfg, profile, prices, events = _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends)
+    _, holdings = _run(prices,events,cfg,profile)
+    if holdings.history.isna().any(): raise ValueError("Simulation produced an invalid missing history")
+    return holdings
