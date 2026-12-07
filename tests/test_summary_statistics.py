@@ -15,7 +15,8 @@ def test_yearly_irr_quartiles_include_annualized_final_partial_year():
     history = pd.Series([100.0, 110.0, 99.0, 104.0], index=dates)
 
     metrics = compute_portfolio_metrics(history)
-    interval_days = np.diff(dates.asi8) / (24 * 60 * 60 * 1e9)
+    # Use seconds rather than the raw integer values, whose unit depends on the pandas version.
+    interval_days = pd.Series(dates).diff().dt.total_seconds().to_numpy()[1:] / (24 * 60 * 60)
     yearly_irrs = np.array(
         [
             1.1 ** (365.25 / interval_days[0]) - 1,

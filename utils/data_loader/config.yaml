@@ -6,5 +6,5 @@ periods:
   #the first full year for VTSMX
   train_year_start: 1993
   train_year_end: 2014
-boostrapping:
+bootstrapping:
   block_duration: 6
