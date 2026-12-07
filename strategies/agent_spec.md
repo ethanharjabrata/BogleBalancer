@@ -11,10 +11,10 @@ reward_t = (per-step IRR (of whole portfolio + the new cash that came in) term -
 State:
 Current equity weight of portfolio
 trailing 12 month IRR (so IRR assuming a lump inflow of starting portfolio value at beginning of last year+ inflows for the last 12 months) 
-Trailing 3 month volatility
+Trailing 12 month volatility for each asset
 Months since rebalance
 Current Portfolio drawdown since last recorded peak
 
 Action:
-Since this is a binary portfolio, the agent needs to only suggest a equity weight from [0,1], then bond weight is simply equity - bond. If equity weight is equal to the current equity weight (within 1e-5 because at that point we're looking at a couple cents) the code should specifically choose to not rebalance .
-
+Since this is a binary portfolio, the agent needs to only suggest a equity weight from [0,1], then bond weight is simply 1 - equity. 
+It should also output a binary hold flag, where if hold is true it prevents rebalancing no matter the equity weight. 

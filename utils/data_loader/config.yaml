@@ -1,0 +1,10 @@
+periods: 
+  test_year_start: 2020
+  test_year_end: 2025
+  val_year_start: 2015
+  val_year_end: 2019
+  #the first full year for VTSMX
+  train_year_start: 1993
+  train_year_end: 2014
+boostrapping:
+  block_duration: 6
