@@ -40,7 +40,8 @@ def compute_portfolio_metrics(
     Returns:
     --------
     dict containing annualized return, yearly IRR quartiles, Volatility,
-    Sharpe Ratio, Max Drawdown, and Beta.
+    Sharpe Ratio, Max Drawdown, and Beta. When cash flows are supplied, Max
+    Drawdown is measured on returns with those flows removed.
     """
     settings = settings or {}
 
@@ -104,7 +105,10 @@ def compute_portfolio_metrics(
     # 3. QuantStats Risk Metrics
     ann_volatility = qs.stats.volatility(port_returns, periods=periods_per_year)
     sharpe_ratio = qs.stats.sharpe(port_returns, rf=rf_rate, periods=periods_per_year)
-    max_drawdown = qs.stats.max_drawdown(portfolio_history)
+    drawdown_history = portfolio_history
+    if return_cash_flows is not None:
+        drawdown_history = _flow_adjusted_index(portfolio_history, return_cash_flows)
+    max_drawdown = qs.stats.max_drawdown(drawdown_history)
 
     # 4. Beta via QuantStats
     beta = np.nan
@@ -127,6 +131,30 @@ def compute_portfolio_metrics(
         "Benchmark Asset": settings.get("benchmark_ticker", "VTI"),
         "Risk-Free Asset": settings.get("risk_free_ticker", "VBIL"),
     }
+
+
+def compute_yearly_irrs(
+    portfolio_history: pd.Series, inflow_value: float, inflow_frequency: str
+) -> list[float]:
+    """Return the finite yearly IRRs behind the ``Yearly IRR`` quartiles."""
+    history = portfolio_history.sort_index().dropna()
+    inflows = _regular_inflows(history.index, float(inflow_value), inflow_frequency)
+    return [irr for irr in _calculate_yearly_irrs(history, inflows) if np.isfinite(irr)]
+
+
+def _flow_adjusted_index(
+    portfolio_history: pd.Series, cash_flows: pd.Series
+) -> pd.Series:
+    """Growth of 1 unit with external cash flows removed (time-weighted).
+
+    Each value is taken to include any flow dated that day, so the flow is
+    subtracted before comparing with the previous value.
+    """
+    flows = cash_flows.reindex(portfolio_history.index).fillna(0.0)
+    growth = (portfolio_history - flows) / portfolio_history.shift()
+    # No return is defined for the first observation or after a zero value.
+    growth = growth.replace([np.inf, -np.inf], np.nan).fillna(1.0)
+    return growth.cumprod()
 
 
 def _regular_inflows(

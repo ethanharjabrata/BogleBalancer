@@ -38,3 +38,17 @@ def test_drawdown_plot_is_saved(tmp_path, monkeypatch):
     output = plot._save_drawdown_plot(results)
     assert output.parent == tmp_path
     assert output.stat().st_size > 0
+
+
+def test_irr_boxplot_is_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(plot, "REBALANCING_DIR", tmp_path)
+    results = pd.DataFrame(
+        {
+            "rebalance_threshold": [0.0, 0.0, 0.1, 0.1],
+            "path": ["gross", "net", "gross", "net"],
+            "Yearly IRRs": [[-0.2, 0.1, 0.15], [-0.21, 0.09, 0.14]] * 2,
+        }
+    )
+    output = plot._save_plot(results)
+    assert output.parent == tmp_path
+    assert output.stat().st_size > 0

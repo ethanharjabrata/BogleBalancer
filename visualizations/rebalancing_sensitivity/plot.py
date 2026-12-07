@@ -34,7 +34,10 @@ from strategies.baseline import (  # noqa: E402
     load_settings,
     simulate_baseline,
 )
-from utils.summary_statistics.calculate_summary import compute_portfolio_metrics  # noqa: E402
+from utils.summary_statistics.calculate_summary import (  # noqa: E402
+    compute_portfolio_metrics,
+    compute_yearly_irrs,
+)
 
 QUARTILE_COLUMNS = ("Yearly IRR Q1", "Yearly IRR Q2", "Yearly IRR Q3")
 
@@ -109,7 +112,7 @@ def _collect_results(
     sensitivity_settings: dict[str, Any],
 ) -> pd.DataFrame:
     inflows = strategy_settings["inflows"]
-    rows: list[dict[str, float | str]] = []
+    rows: list[dict[str, float | str | list[float]]] = []
     for threshold in thresholds:
         gross_history, net_history = simulate_baseline(
             STRATEGY_SETTINGS_PATH,
@@ -140,55 +143,80 @@ def _collect_results(
                     "path": path_name,
                     **dict(zip(QUARTILE_COLUMNS, quartiles)),
                     "Max Drawdown": float(metrics["Max Drawdown"]),
+                    "Yearly IRRs": compute_yearly_irrs(
+                        history, float(inflows["value"]), inflows["frequency"]
+                    ),
                 }
             )
     return pd.DataFrame(
         rows,
-        columns=["rebalance_threshold", "path", *QUARTILE_COLUMNS, "Max Drawdown"],
+        columns=[
+            "rebalance_threshold",
+            "path",
+            *QUARTILE_COLUMNS,
+            "Max Drawdown",
+            "Yearly IRRs",
+        ],
     )
 
 
 def _save_plot(results: pd.DataFrame) -> Path:
-    """Save gross and net yearly IRR quartiles together in one figure."""
-    fig, ax = plt.subplots()
+    """Save overlaid gross and net yearly IRR boxplots per rebalance threshold."""
+    thresholds = sorted(results["rebalance_threshold"].unique())
+    positions = np.arange(len(thresholds))
+
+    fig, ax = plt.subplots(figsize=(11, 5.5))
     try:
-        for path_name, label in (
-            ("gross", "Gross / no drag"),
-            ("net", "Net / drag-adjusted"),
+        handles = []
+        # Both paths share an x position; the narrower net box sits inside gross.
+        for path_name, label, color, width, alpha in (
+            ("gross", "Gross / no drag", "C0", 0.7, 0.3),
+            ("net", "Net / drag-adjusted", "C1", 0.36, 0.55),
         ):
-            selected = results.loc[results["path"] == path_name].sort_values(
+            selected = results.loc[results["path"] == path_name].set_index(
                 "rebalance_threshold"
             )
-            x = selected["rebalance_threshold"].to_numpy(dtype=float)
-            q1 = selected["Yearly IRR Q1"].to_numpy(dtype=float)
-            q2 = selected["Yearly IRR Q2"].to_numpy(dtype=float)
-            q3 = selected["Yearly IRR Q3"].to_numpy(dtype=float)
-            quartiles_are_finite = all(
-                np.isfinite(values).all() for values in (x, q1, q2, q3)
-            )
-            if not quartiles_are_finite:
+            samples = [
+                np.asarray(selected.at[threshold, "Yearly IRRs"], dtype=float)
+                for threshold in thresholds
+            ]
+            if not all(s.size and np.isfinite(s).all() for s in samples):
                 raise ValueError(
-                    f"Cannot plot non-finite yearly IRR values for {path_name}"
+                    f"Cannot plot empty or non-finite yearly IRR values for {path_name}"
                 )
-            if not ((q1 <= q2).all() and (q2 <= q3).all()):
-                raise ValueError(
-                    f"Cannot plot unordered yearly IRR quartiles for {path_name}"
-                )
-            ax.errorbar(
-                x,
-                q2,
-                yerr=np.vstack((q2 - q1, q3 - q2)),
-                fmt="o-",
-                capsize=4,
-                label=label,
+            line = {"color": color, "linewidth": 1.5}
+            boxes = ax.boxplot(
+                samples,
+                positions=positions,
+                widths=width,
+                patch_artist=True,
+                manage_ticks=False,
+                boxprops={"facecolor": (color, alpha), "edgecolor": color},
+                medianprops={"color": color, "linewidth": 2.5},
+                whiskerprops=line,
+                capprops=line,
+                flierprops={
+                    "marker": "o" if path_name == "gross" else "x",
+                    "markeredgecolor": color,
+                    "markersize": 7 if path_name == "gross" else 5,
+                },
             )
+            handles.append((boxes["boxes"][0], label))
 
         ax.set_title("Yearly IRR by Rebalance Threshold")
         ax.set_xlabel("Rebalance threshold (maximum absolute asset-weight drift)")
         ax.set_ylabel("Yearly IRR")
+        ax.set_xticks(positions, [f"{value:g}" for value in thresholds])
         ax.yaxis.set_major_formatter(PercentFormatter(xmax=1.0))
-        ax.grid(True, alpha=0.3)
-        ax.legend()
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.set_axisbelow(True)
+        ax.legend(
+            *zip(*handles),
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.12),
+            ncols=2,
+            frameon=False,
+        )
         fig.tight_layout()
         output = REBALANCING_DIR / "irr_vs_rebalance_threshold.png"
         fig.savefig(output, dpi=150)
@@ -267,7 +295,7 @@ def main() -> None:
     results = _collect_results(
         thresholds, prices, dividends, strategy_settings, sensitivity_settings
     )
-    results.to_csv(RESULTS_PATH, index=False)
+    results.drop(columns="Yearly IRRs").to_csv(RESULTS_PATH, index=False)
     plot = _save_plot(results)
     print(f"Saved {len(results)} rows to {RESULTS_PATH}")
     print(f"Saved plot to {plot}")

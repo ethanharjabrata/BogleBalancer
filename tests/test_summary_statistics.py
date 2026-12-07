@@ -2,7 +2,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from utils.summary_statistics.calculate_summary import compute_portfolio_metrics
+from utils.summary_statistics.calculate_summary import (
+    compute_portfolio_metrics,
+    compute_yearly_irrs,
+)
 
 
 def test_yearly_irr_quartiles_include_annualized_final_partial_year():
@@ -41,3 +44,39 @@ def test_regular_contributions_are_removed_from_annualized_returns():
 
     assert metrics["Annualized IRR (Cash-Flow Adj.)"] == pytest.approx(0.0, abs=1e-6)
     assert metrics["Yearly IRR Q2"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_max_drawdown_excludes_monthly_inflows():
+    dates = pd.to_datetime(["2024-01-01", "2024-02-01", "2024-03-01"])
+    # 1000 invested monthly: the holding halves in February, then is flat.
+    history = pd.Series([1000.0, 1500.0, 2500.0], index=dates)
+
+    metrics = compute_portfolio_metrics(
+        history, inflow_value=1000.0, inflow_frequency="monthly"
+    )
+
+    assert metrics["Max Drawdown"] == pytest.approx(-0.5)
+
+
+def test_max_drawdown_excludes_explicit_cash_flows():
+    dates = pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"])
+    history = pd.Series([1000.0, 500.0, 1100.0], index=dates)
+    # A withdrawal is not a loss; a later inflow does not repair the real one.
+    cash_flows = pd.Series([-500.0, 700.0], index=dates[1:])
+
+    metrics = compute_portfolio_metrics(history, cash_flows=cash_flows)
+
+    assert metrics["Max Drawdown"] == pytest.approx(-0.2)
+
+
+def test_yearly_irrs_match_reported_quartiles():
+    dates = pd.date_range("2020-01-01", "2023-01-01", freq="MS")
+    history = pd.Series(1000.0 * np.arange(1, len(dates) + 1), index=dates)
+
+    irrs = compute_yearly_irrs(history, 1000.0, "monthly")
+    metrics = compute_portfolio_metrics(
+        history, inflow_value=1000.0, inflow_frequency="monthly"
+    )
+
+    assert len(irrs) == 3
+    assert metrics["Yearly IRR Q2"] == pytest.approx(np.median(irrs))
