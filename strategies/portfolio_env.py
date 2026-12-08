@@ -1,0 +1,369 @@
+"""Monthly portfolio environment: apply the agent's action, step one month, return the next state.
+
+Month numbering: ``V_k`` is the portfolio value at the end of month ``k``, before the next
+contribution. Months 1..12 are the warm-up and the episode starts at month 13. Reward and
+scoring are not part of this module.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import brentq
+
+from strategies.baseline import (
+    DRAG_SETTINGS_PATH,
+    SETTINGS_PATH,
+    _buy,
+    _sell,
+    _tax_profile,
+    _validate_config,
+    load_settings,
+    simulate_net_holdings,
+)
+from utils.data_loader.data_loader import RETURN_COLUMNS, EvaluationData
+from utils.data_loader.sampling import SampledPath
+from utils.drag_funcs.dividend_witholding import calculate_dividend_tax
+
+STATE_FEATURES = (
+    "equity_weight",
+    "trailing_irr",
+    "equity_volatility",
+    "bond_volatility",
+    "months_since_rebalance",
+    "drawdown",
+)
+WARMUP_MONTHS = 12
+_START_PRICE = 100.0
+_SAMPLE_ANCHOR = "2001-01-31"  # month 1 of a sampled path
+_WEIGHT_GAP_TOLERANCE = 1e-9
+
+
+@dataclass(frozen=True, eq=False)
+class StepResult:
+    """Outcome of one month. ``value`` is ``V_k`` and ``date`` is the end of that month."""
+
+    observation: np.ndarray
+    done: bool
+    value: float
+    contribution: float
+    rebalanced: bool
+    taxes: float  # capital gains tax plus dividend tax
+    fees: float
+    date: pd.Timestamp
+
+
+@dataclass
+class _State:
+    month: int
+    shares: np.ndarray
+    prices: np.ndarray
+    cash: float
+    unpaid: float  # declared net dividends, invested at the next step
+    lots: list[list[dict[str, Any]]]
+    months_since_rebalance: int
+    values: list[float]  # V_0..V_month
+    index: float  # contribution-free growth since the end of warm-up
+    peak: float
+
+    def copy(self) -> _State:
+        return _State(
+            self.month,
+            self.shares.copy(),
+            self.prices.copy(),
+            self.cash,
+            self.unpaid,
+            [[dict(lot) for lot in asset] for asset in self.lots],
+            self.months_since_rebalance,
+            list(self.values),
+            self.index,
+            self.peak,
+        )
+
+    @property
+    def value(self) -> float:
+        return float(self.shares @ self.prices + self.cash + self.unpaid)
+
+
+def validate_action(action: np.ndarray) -> tuple[float, bool]:
+    """Check an action and return ``(equity_target, hold)``. Nothing is clipped or rounded.
+
+    ``action`` is an ndarray of shape (2,). The first value is a continuous value from 0 to 1:
+    the target equity weight (bond weight is 1 minus it). The second value is a binary hold
+    label: 1 means hold (no rebalancing), 0 means rebalance. The month's cash flow is invested
+    toward the target in both cases.
+    """
+    if not isinstance(action, np.ndarray):
+        raise TypeError(f"action must be a numpy ndarray, got {type(action).__name__}")
+    if action.dtype.kind not in "iuf":
+        raise TypeError(f"action must have an integer or float dtype, got {action.dtype}")
+    if action.shape != (2,):
+        raise ValueError(f"action must have shape (2,), got {action.shape}")
+    if not np.isfinite(action).all():
+        raise ValueError(f"action must be finite, got {action}")
+    target, hold = action[0], action[1]
+    if not 0 <= target <= 1:
+        raise ValueError(f"The equity target must be from 0 to 1, got {target}")
+    if hold != 0 and hold != 1:
+        raise ValueError(f"The hold label must be exactly 0 or 1, got {hold}")
+    return float(target), bool(hold)
+
+
+def _market_move(
+    shares: np.ndarray, prices: np.ndarray, returns: np.ndarray, tax: Callable[[float], tuple[float, float]]
+) -> tuple[np.ndarray, float, float]:
+    """Move one month. ``returns`` is a row ordered as ``RETURN_COLUMNS``.
+
+    Returns ``(new_prices, net_dividends, dividend_tax)``; dividends are declared on ``shares``.
+    """
+    net, taxes = 0.0, 0.0
+    for gross in shares * prices * returns[2:]:
+        if gross > 0:
+            post, paid = tax(float(gross))
+            net += post
+            taxes += paid
+    return prices * (1 + returns[:2]), net, taxes
+
+
+def _trailing_irr(start_value: float, contribution: float, end_value: float) -> float:
+    """Annualised IRR over 12 months, with each contribution made at the start of its month."""
+    if start_value <= 0 and contribution <= 0:
+        raise ValueError("The IRR is undefined: nothing was invested in the trailing window")
+
+    def surplus(growth: float) -> float:  # growth = 1 + monthly rate
+        return start_value * growth**12 + contribution * sum(growth**j for j in range(1, 13)) - end_value
+
+    upper = 2.0
+    while surplus(upper) < 0 and upper < 1e12:
+        upper *= 2
+    try:
+        growth = brentq(surplus, 0.0, upper, xtol=1e-14)
+    except (ValueError, RuntimeError) as exc:
+        raise ValueError(f"The IRR solver failed for start={start_value}, end={end_value}") from exc
+    return float(growth**12 - 1)
+
+
+class PortfolioEnv:
+    """Two-asset (equity, bond) portfolio stepped one month at a time.
+
+    Build it with ``from_sample`` (training) or ``from_evaluation`` (validation and test). The
+    first 12 months are a warm-up run with the net baseline strategy; the episode is the rest.
+    """
+
+    def __init__(
+        self,
+        returns: pd.DataFrame,
+        dates: pd.DatetimeIndex,
+        settings_path: Path | str,
+        drag_settings_path: Path | str,
+    ) -> None:
+        """``returns`` has months 1..n; ``dates`` has the month ends 0..n."""
+        if len(returns) <= WARMUP_MONTHS:
+            raise ValueError(f"Need at least 1 episode month after the {WARMUP_MONTHS} warm-up months")
+        values = returns.loc[:, list(RETURN_COLUMNS)].to_numpy(dtype=float, copy=True)
+        if not np.isfinite(values).all() or (values[:, :2] <= -1).any() or (values[:, 2:] < 0).any():
+            raise ValueError("Returns must be finite, with price returns above -1 and non-negative yields")
+        self._returns = values
+        self._dates = pd.DatetimeIndex(dates)
+
+        config = _validate_config(load_settings(settings_path))
+        if config.inflow_frequency != "monthly":
+            raise ValueError(f"inflows.frequency must be 'monthly', got {config.inflow_frequency!r}")
+        self._contribution = config.inflow_value
+        self._profile = _tax_profile(drag_settings_path)
+        self._initial = self._warm_up(config.tickers, settings_path, drag_settings_path)
+        self._state: _State | None = None
+
+    @classmethod
+    def from_sample(
+        cls,
+        path: SampledPath,
+        settings_path: Path | str = SETTINGS_PATH,
+        drag_settings_path: Path | str = DRAG_SETTINGS_PATH,
+    ) -> PortfolioEnv:
+        """Training episode. Months get consecutive dates from a fixed January."""
+        if not isinstance(path, SampledPath):
+            raise TypeError(f"from_sample requires a SampledPath, got {type(path).__name__}")
+        first = pd.Timestamp(_SAMPLE_ANCHOR) - pd.offsets.MonthEnd(1)
+        dates = pd.date_range(first, periods=len(path.returns) + 1, freq="ME")
+        return cls(path.returns, dates, settings_path, drag_settings_path)
+
+    @classmethod
+    def from_evaluation(
+        cls,
+        data: EvaluationData,
+        settings_path: Path | str = SETTINGS_PATH,
+        drag_settings_path: Path | str = DRAG_SETTINGS_PATH,
+    ) -> PortfolioEnv:
+        """Validation or test episode, on the real dates."""
+        if not isinstance(data, EvaluationData):
+            raise TypeError(f"from_evaluation requires EvaluationData, got {type(data).__name__}")
+        if len(data.warmup.dates) != WARMUP_MONTHS:
+            raise ValueError(f"Warm-up must be exactly {WARMUP_MONTHS} months, got {len(data.warmup.dates)}")
+        returns = pd.concat([data.warmup.frame, data.episode.frame])
+        before = returns.index[:1] - pd.offsets.MonthEnd(1)
+        return cls(returns, before.append(returns.index), settings_path, drag_settings_path)
+
+    def _dividend_tax(self, gross: float) -> tuple[float, float]:
+        """``(post_tax, tax)``, with the same arguments as the baseline."""
+        result = calculate_dividend_tax({
+            "dividend_amount": gross,
+            "is_qualified": True,
+            "is_foreign": False,
+            "foreign_withholding_rate": 0.0,
+            "tax_profile": self._profile,
+        })
+        return result[1], result[3]
+
+    def _warm_up(
+        self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str
+    ) -> _State:
+        """Run the net baseline on month ends 0..11, then apply month 12's market move."""
+        warmup = self._returns[:WARMUP_MONTHS]
+        prices = _START_PRICE * np.vstack([np.ones(2), np.cumprod(1 + warmup[:, :2], axis=0)])
+        dividends = np.vstack([np.zeros(2), warmup[:, 2:] * prices[:-1]])
+        dates = self._dates[:WARMUP_MONTHS]
+        holdings = simulate_net_holdings(
+            settings_path,
+            drag_settings_path,
+            market_data=pd.DataFrame(prices[:WARMUP_MONTHS], index=dates, columns=list(tickers)),
+            dividends=pd.DataFrame(dividends[:WARMUP_MONTHS], index=dates, columns=list(tickers)),
+            dividend_pay_lag_days=0,
+        )
+        values = [0.0, *(holdings.history.to_numpy()[1:] - self._contribution)]
+        state = _State(
+            month=WARMUP_MONTHS - 1,
+            shares=holdings.shares.to_numpy(dtype=float, copy=True),
+            prices=prices[WARMUP_MONTHS - 1].copy(),
+            cash=holdings.cash,
+            unpaid=holdings.receivable,
+            lots=[[dict(lot) for lot in holdings.lots[ticker]] for ticker in tickers],
+            months_since_rebalance=holdings.last_rebalance,
+            values=[float(value) for value in values],
+            index=1.0,
+            peak=1.0,
+        )
+        self._move_market(state)
+        return state
+
+    def _move_market(self, state: _State) -> float:
+        """Advance ``state`` through the next month and return the dividend tax."""
+        state.prices, net, taxes = _market_move(
+            state.shares, state.prices, self._returns[state.month], self._dividend_tax
+        )
+        state.unpaid += net
+        state.month += 1
+        state.values.append(state.value)
+        return taxes
+
+    def _trade(self, state: _State, target: float, hold: bool) -> tuple[bool, dict[str, float]]:
+        """Invest the cash flow toward the target, then rebalance unless holding."""
+        weights = np.array([target, 1 - target])
+        date = self._dates[state.month]
+        costs = {"taxes": 0.0, "fees": 0.0}
+        state.cash += self._contribution + state.unpaid
+        state.unpaid = 0.0
+
+        self._buy_deficits(state, weights, date, costs)
+
+        sold = False
+        total = state.cash + float(state.shares @ state.prices)
+        if not hold and total > 0:
+            gap = np.max(np.abs(state.shares * state.prices / total - weights))
+            if gap > _WEIGHT_GAP_TOLERANCE:
+                before = state.shares.copy()
+                state.cash = _sell(
+                    state.shares, state.cash, state.prices, total * weights, state.lots, date, self._profile, costs
+                )
+                sold = bool((state.shares < before).any())
+                # Targets are the pre-sale ones, as in the baseline; costs leave a small shortfall.
+                self._buy_deficits(state, weights, date, costs, total)
+        return sold, costs
+
+    @staticmethod
+    def _buy_deficits(
+        state: _State,
+        weights: np.ndarray,
+        date: pd.Timestamp,
+        costs: dict[str, float],
+        total: float | None = None,
+    ) -> None:
+        """Spend cash on the assets below ``total * weights``. Never sells."""
+        if total is None:
+            total = state.cash + float(state.shares @ state.prices)
+        deficits = np.maximum(total * weights - state.shares * state.prices, 0.0)
+        if state.cash > 0 and deficits.sum() > 0:
+            state.cash = _buy(
+                state.shares, state.cash, state.prices, deficits / deficits.sum(), state.lots, date, True, costs
+            )
+
+    def _observe(self, state: _State) -> np.ndarray:
+        equity = state.shares * state.prices
+        tradable = state.cash + equity.sum()
+        if tradable <= 0:
+            raise ValueError("The observation is undefined for an empty portfolio")
+        window = self._returns[state.month - WARMUP_MONTHS : state.month]
+        volatility = np.std(window[:, :2] + window[:, 2:], axis=0, ddof=1)
+        observation = np.array(
+            [
+                equity[0] / tradable,
+                _trailing_irr(state.values[state.month - WARMUP_MONTHS], self._contribution, state.values[-1]),
+                volatility[0],
+                volatility[1],
+                state.months_since_rebalance,
+                1 - state.index / state.peak,
+            ],
+            dtype=np.float32,
+        )
+        if not np.isfinite(observation).all():
+            raise ValueError(f"Observation is not finite: {dict(zip(STATE_FEATURES, observation, strict=True))}")
+        return observation
+
+    def reset(self) -> np.ndarray:
+        """Restore the end-of-warm-up state and return the first observation."""
+        self._state = self._initial.copy()
+        return self._observe(self._state)
+
+    def step(self, action: np.ndarray) -> StepResult:
+        """Trade at the current month end, then move through the next month.
+
+        ``action`` is an ndarray of shape (2,). The first value is a continuous value from 0 to 1:
+        the target equity weight (bond weight is 1 minus it). The second value is a binary hold
+        label: 1 means hold (no rebalancing), 0 means rebalance. The month's cash flow is invested
+        toward the target in both cases.
+        """
+        target, hold = validate_action(action)
+        if self._state is None:
+            raise RuntimeError("Call reset() before step()")
+        if self._state.month >= len(self._returns):
+            raise RuntimeError("The episode is done; call reset()")
+
+        # Work on a copy so that a failure part-way leaves the environment unchanged.
+        state = self._state.copy()
+        rebalanced, costs = self._trade(state, target, hold)
+        state.months_since_rebalance = 1 if rebalanced else state.months_since_rebalance + 1
+
+        previous = state.values[-1]
+        dividend_tax = self._move_market(state)
+        invested = previous + self._contribution
+        if invested <= 0:
+            raise ValueError("The drawdown is undefined for an empty portfolio")
+        state.index *= state.values[-1] / invested
+        state.peak = max(state.peak, state.index)
+
+        observation = self._observe(state)
+        self._state = state
+        return StepResult(
+            observation=observation,
+            done=state.month >= len(self._returns),
+            value=state.values[-1],
+            contribution=self._contribution,
+            rebalanced=rebalanced,
+            taxes=costs["taxes"] + dividend_tax,
+            fees=costs["fees"],
+            date=self._dates[state.month],
+        )

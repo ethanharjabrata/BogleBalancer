@@ -30,9 +30,10 @@ class Holdings:
     ``receivable`` is declared but unpaid dividend cash (already counted in the history,
     not yet reinvested). ``last_rebalance`` is the number of calendar months since the last rebalance,
     counting that month and the ``as_of`` month; the initial purchase counts as a rebalance. After a
-    12-month warm-up with no later rebalance it is 12.
+    12-month warm-up with no later rebalance it is 12. ``lots`` maps each ticker to a copy of its
+    remaining FIFO tax lots (``shares``, ``basis``, ``date``), oldest first.
     """
-    as_of: pd.Timestamp; shares: pd.Series; values: pd.Series; cash: float; receivable: float; last_rebalance: int; history: pd.Series
+    as_of: pd.Timestamp; shares: pd.Series; values: pd.Series; cash: float; receivable: float; last_rebalance: int; history: pd.Series; lots: dict[str, list[dict[str, Any]]]
 
     @property
     def total_value(self) -> float:
@@ -64,7 +65,7 @@ def _frequency(value: Any, name: str) -> str:
     if result not in _FREQUENCIES: raise ValueError(f"Unsupported {name}: {value!r}; supported values are {sorted(_FREQUENCIES)}")
     return result
 
-def _validate_config(s: dict[str, Any], rebalance_threshold: float | None = None) -> _Config:
+def _validate_config(s: dict[str, Any], rebalance_threshold: float | None = None, dividend_pay_lag_days: int | None = None) -> _Config:
     try: timeframe, baseline, inflows = s["timeframe"], s["baseline"], s["inflows"]
     except KeyError as exc: raise ValueError(f"Missing required baseline settings section: {exc.args[0]}") from exc
     if not all(isinstance(x, dict) for x in (timeframe, baseline, inflows)): raise ValueError("timeframe, baseline, and inflows must be mappings")
@@ -75,7 +76,7 @@ def _validate_config(s: dict[str, Any], rebalance_threshold: float | None = None
     weights = np.array([_number(baseline.get("us_equities_weight"), "equity weight"), _number(baseline.get("us_bonds_weight"), "bond weight")])
     if np.any(weights < 0) or not np.isclose(weights.sum(), 1, atol=_WEIGHT_TOLERANCE, rtol=0): raise ValueError(f"Baseline weights must be non-negative and sum to 1.0 within {_WEIGHT_TOLERANCE}")
     threshold = baseline.get("rebalance_threshold") if rebalance_threshold is None else rebalance_threshold
-    pay_lag = baseline.get("dividend_pay_lag_days", 1)
+    pay_lag = baseline.get("dividend_pay_lag_days", 1) if dividend_pay_lag_days is None else dividend_pay_lag_days
     if isinstance(pay_lag, bool) or not isinstance(pay_lag, int) or pay_lag < 0: raise ValueError("dividend_pay_lag_days must be a non-negative integer")
     return _Config(start, end, (tickers[0].strip(), tickers[1].strip()), weights, _frequency(baseline.get("rebalance_frequency"), "rebalance frequency"), _number(threshold, "rebalance threshold", True), _frequency(inflows.get("frequency"), "inflow frequency"), _number(inflows.get("value"), "inflow value", True), pay_lag)
 
@@ -132,15 +133,18 @@ def eligible_dates(index: pd.DatetimeIndex, frequency: str) -> pd.DatetimeIndex:
     keys = index.to_period({"monthly":"M", "quarterly":"Q", "yearly":"Y"}[frequency])
     return pd.DatetimeIndex(index[~keys.duplicated()])
 
-def _buy(shares, cash, prices, proportions, lots, date, net):
+def _buy(shares, cash, prices, proportions, lots, date, net, costs=None):
+    """Spend ``cash`` in ``proportions``, updating ``shares`` and ``lots``. Fees are added to ``costs["fees"]`` if given."""
     for i, amount in enumerate(cash * proportions):
         if amount <= 0: continue
         fee = calculate_brokerage_fees({"value": amount, "transaction_type":"purchase"})[3] if net else 0.
         amount = min(amount, cash); qty = max(0., (amount - min(fee, amount)) / prices[i]); shares[i] += qty; cash -= amount
+        if costs is not None: costs["fees"] += min(fee, amount)
         if lots is not None and qty: lots[i].append({"shares":qty, "basis":qty * prices[i], "date":date})
     return max(cash, 0.)
 
-def _sell(shares, cash, prices, targets, lots, date, profile):
+def _sell(shares, cash, prices, targets, lots, date, profile, costs=None):
+    """Sell down to ``targets`` (FIFO). Fees and capital gains tax are added to ``costs["fees"]`` and ``costs["taxes"]`` if given."""
     for i, excess in enumerate(np.maximum(shares * prices - targets, 0.)):
         qty = min(shares[i], excess / prices[i]); gross = qty * prices[i]
         if qty <= 0: continue
@@ -153,6 +157,7 @@ def _sell(shares, cash, prices, targets, lots, date, profile):
                 lot["shares"] -= used; lot["basis"] -= basis; left -= used
                 if lot["shares"] <= 1e-12: lots[i].pop(0)
         shares[i] -= qty; cash += max(0., gross-fee-tax)
+        if costs is not None: costs["fees"] += fee; costs["taxes"] += tax
     return cash
 
 def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: TaxProfile | None) -> tuple[pd.Series, Holdings]:
@@ -183,11 +188,12 @@ def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: T
     tickers = list(cfg.tickers)
     last_rebalance = 12*(dates[-1].year - rebalance_date.year) + dates[-1].month - rebalance_date.month + 1
     series = pd.Series(history,index=dates,dtype=float,name="net_portfolio_value" if profile else "gross_portfolio_value")
-    holdings = Holdings(pd.Timestamp(dates[-1]), pd.Series(shares,index=tickers,dtype=float), pd.Series(shares*price,index=tickers,dtype=float), float(cash), float(receivable), last_rebalance, series)
+    remaining = {ticker: [dict(lot) for lot in lots[i]] if lots is not None else [] for i, ticker in enumerate(tickers)}
+    holdings = Holdings(pd.Timestamp(dates[-1]), pd.Series(shares,index=tickers,dtype=float), pd.Series(shares*price,index=tickers,dtype=float), float(cash), float(receivable), last_rebalance, series, remaining)
     return series, holdings
 
-def _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends):
-    cfg = _validate_config(load_settings(config_path), rebalance_threshold); profile = _tax_profile(drag_config_path)
+def _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends, dividend_pay_lag_days=None):
+    cfg = _validate_config(load_settings(config_path), rebalance_threshold, dividend_pay_lag_days); profile = _tax_profile(drag_config_path)
     prices, events = load_market_data(cfg.tickers,cfg.start_year,cfg.end_year) if market_data is None else (_clean_prices(market_data,cfg.tickers),_clean_dividends(dividends,cfg.tickers))
     return cfg, profile, prices, events
 
@@ -198,13 +204,16 @@ def simulate_baseline(config_path: Path | str = SETTINGS_PATH, drag_config_path:
     if gross.empty or net.empty or gross.isna().any() or net.isna().any(): raise ValueError("Simulation produced an invalid empty or missing history")
     return gross, net
 
-def simulate_net_holdings(config_path: Path | str = SETTINGS_PATH, drag_config_path: Path | str = DRAG_SETTINGS_PATH, *, rebalance_threshold: float | None = None, market_data: pd.DataFrame | None = None, dividends: pd.DataFrame | None = None) -> Holdings:
+def simulate_net_holdings(config_path: Path | str = SETTINGS_PATH, drag_config_path: Path | str = DRAG_SETTINGS_PATH, *, rebalance_threshold: float | None = None, market_data: pd.DataFrame | None = None, dividends: pd.DataFrame | None = None, dividend_pay_lag_days: int | None = None) -> Holdings:
     """Return the net-of-tax holdings at the last date, using the same inputs and net simulation as ``simulate_baseline``.
 
     The RL agent's validation and test episodes start from these holdings, taken at the end of warm-up. Accepts the same inputs as
     ``simulate_baseline``; the returned ``history`` is identical to its net history.
+
+    ``dividend_pay_lag_days`` overrides the YAML pay lag (in data rows); ``None`` keeps the YAML value. With an
+    override, ``history`` matches ``simulate_baseline`` only if the YAML holds the same lag.
     """
-    cfg, profile, prices, events = _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends)
+    cfg, profile, prices, events = _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends, dividend_pay_lag_days)
     _, holdings = _run(prices,events,cfg,profile)
     if holdings.history.isna().any(): raise ValueError("Simulation produced an invalid missing history")
     return holdings
