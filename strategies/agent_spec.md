@@ -17,4 +17,6 @@ Current Portfolio drawdown since last recorded peak
 
 Action:
 Since this is a binary portfolio, the agent needs to only suggest a equity weight from [0,1], then bond weight is simply 1 - equity. 
-It should also output a binary hold flag, where if hold is true it prevents rebalancing no matter the equity weight. 
+It should also output a binary hold flag, where if hold is true it prevents rebalancing. 
+No matter the hold flag, the additional cashflow for the month (the 1000 + any dividends) is allocated to move the portfolio towards the agent's target weights.
+if hold is false, the portfolio is rebalanced if it still isn't at the target weights after allocating the cashflow for the month. 
