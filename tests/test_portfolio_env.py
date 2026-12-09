@@ -4,9 +4,13 @@ import pytest
 import yaml
 
 from strategies.baseline import simulate_net_holdings
-from strategies.portfolio_env import STATE_FEATURES, PortfolioEnv, validate_action
 from utils.data_loader.data_loader import RETURN_COLUMNS, EvaluationData, ReturnData
 from utils.data_loader.sampling import SampledPath
+from utils.portfolio_env.portfolio_env import (
+    STATE_FEATURES,
+    PortfolioEnv,
+    validate_action,
+)
 
 WEIGHT, IRR, EQUITY_VOL, BOND_VOL, MONTHS, DRAWDOWN = range(6)
 
@@ -79,8 +83,8 @@ def _action(target, hold):
 
 def _assert_same_result(a, b):
     np.testing.assert_array_equal(a.observation, b.observation)
-    assert (a.done, a.value, a.contribution, a.rebalanced, a.taxes, a.fees, a.date) == (
-        b.done, b.value, b.contribution, b.rebalanced, b.taxes, b.fees, b.date
+    assert (a.done, a.value, a.contribution, a.rebalanced, a.taxes, a.fees, a.date, a.reward) == (
+        b.done, b.value, b.contribution, b.rebalanced, b.taxes, b.fees, b.date, b.reward
     )
 
 
@@ -387,3 +391,49 @@ def test_net_holdings_pay_lag_override(tmp_path):
     for bad in (-1, 1.5, True, False, "0"):
         with pytest.raises(ValueError, match="dividend_pay_lag_days"):
             simulate_net_holdings(path, dividend_pay_lag_days=bad, **data)
+
+
+# --- Reward ---
+
+def test_first_step_reward_is_defined_and_zero_for_baseline_like_play(settings):
+    env = _env(_returns(), settings)
+    env.reset()
+    result = env.step(_action(0.75, 0))  # flat market, baseline weights
+    assert np.isfinite(result.reward)
+    assert result.reward == pytest.approx(0.0, abs=1e-9)
+
+    # In a falling market, an all-equity agent trails the 75/25 baseline.
+    losing = _env(_returns(episode=[[-0.10, 0, 0, 0]]), settings)
+    losing.reset()
+    assert losing.step(_action(1.0, 0)).reward < 0
+    # ... and in a rising market it beats it.
+    winning = _env(_returns(episode=[[0.10, 0, 0, 0]]), settings)
+    winning.reset()
+    assert winning.step(_action(1.0, 0)).reward > 0
+
+
+def test_baseline_series_starts_at_the_agents_warmup_value(settings):
+    env = _env(_random_returns(18, seed=3), settings)
+    env.reset()
+    month = env._state.month
+    assert env._baseline_values[month] == pytest.approx(env._state.values[-1])
+    assert len(env._baseline_values) == len(env._returns) + 1
+    np.testing.assert_allclose(env._baseline_values[: month + 1], env._state.values)
+    assert env._state.score_state.baseline_value == env._state.score_state.portfolio_value
+
+
+def test_running_mdd_is_carried_and_reset(settings):
+    env = _env(_random_returns(30, seed=5), settings)
+    env.reset()
+    assert env._state.mdd == 0.0
+    seen, previous, result = 0.0, 0.0, None
+    while result is None or not result.done:
+        result = env.step(_action(0.9, 0))
+        state = env._state
+        seen = max(seen, 1 - state.index / state.peak)
+        assert state.mdd >= previous
+        assert state.mdd == pytest.approx(seen)
+        previous = state.mdd
+    assert previous > 0
+    env.reset()
+    assert env._state.mdd == 0.0

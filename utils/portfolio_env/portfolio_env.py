@@ -1,8 +1,9 @@
 """Monthly portfolio environment: apply the agent's action, step one month, return the next state.
 
 Month numbering: ``V_k`` is the portfolio value at the end of month ``k``, before the next
-contribution. Months 1..12 are the warm-up and the episode starts at month 13. Reward and
-scoring are not part of this module.
+contribution. Months 1..12 are the warm-up and the episode starts at month 13. Each step also
+returns the reward from ``utils.scoring_funcs.scoring_funcs``, which compares the agent with the
+net baseline continued from the end of warm-up.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from scipy.optimize import brentq
 from strategies.baseline import (
     DRAG_SETTINGS_PATH,
     SETTINGS_PATH,
+    Holdings,
     _buy,
     _sell,
     _tax_profile,
@@ -28,6 +30,7 @@ from strategies.baseline import (
 from utils.data_loader.data_loader import RETURN_COLUMNS, EvaluationData
 from utils.data_loader.sampling import SampledPath
 from utils.drag_funcs.dividend_witholding import calculate_dividend_tax
+from utils.scoring_funcs.scoring_funcs import ScoreState, running_mdd, score
 
 STATE_FEATURES = (
     "equity_weight",
@@ -55,6 +58,7 @@ class StepResult:
     taxes: float  # capital gains tax plus dividend tax
     fees: float
     date: pd.Timestamp
+    reward: float
 
 
 @dataclass
@@ -69,6 +73,8 @@ class _State:
     values: list[float]  # V_0..V_month
     index: float  # contribution-free growth since the end of warm-up
     peak: float
+    mdd: float  # running maximum drawdown of the index
+    score_state: ScoreState  # snapshot at the last month end, the ``prev`` of the next score
 
     def copy(self) -> _State:
         return _State(
@@ -82,6 +88,8 @@ class _State:
             list(self.values),
             self.index,
             self.peak,
+            self.mdd,
+            self.score_state,
         )
 
     @property
@@ -176,6 +184,15 @@ class PortfolioEnv:
         self._contribution = config.inflow_value
         self._profile = _tax_profile(drag_settings_path)
         self._initial = self._warm_up(config.tickers, settings_path, drag_settings_path)
+        self._baseline_values = self._baseline_series(config.tickers, settings_path, drag_settings_path)
+        self._initial.score_state = ScoreState(
+            portfolio_value=self._initial.values[-1],
+            baseline_value=self._baseline_values[self._initial.month],
+            index=1.0,
+            peak=1.0,
+            mdd=0.0,
+            contribution=0.0,
+        )
         self._state: _State | None = None
 
     @classmethod
@@ -223,17 +240,8 @@ class PortfolioEnv:
         self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str
     ) -> _State:
         """Run the net baseline on month ends 0..11, then apply month 12's market move."""
-        warmup = self._returns[:WARMUP_MONTHS]
-        prices = _START_PRICE * np.vstack([np.ones(2), np.cumprod(1 + warmup[:, :2], axis=0)])
-        dividends = np.vstack([np.zeros(2), warmup[:, 2:] * prices[:-1]])
-        dates = self._dates[:WARMUP_MONTHS]
-        holdings = simulate_net_holdings(
-            settings_path,
-            drag_settings_path,
-            market_data=pd.DataFrame(prices[:WARMUP_MONTHS], index=dates, columns=list(tickers)),
-            dividends=pd.DataFrame(dividends[:WARMUP_MONTHS], index=dates, columns=list(tickers)),
-            dividend_pay_lag_days=0,
-        )
+        prices = self._synthetic_prices(WARMUP_MONTHS)
+        holdings = self._net_baseline(tickers, settings_path, drag_settings_path, WARMUP_MONTHS)
         values = [0.0, *(holdings.history.to_numpy()[1:] - self._contribution)]
         state = _State(
             month=WARMUP_MONTHS - 1,
@@ -246,9 +254,50 @@ class PortfolioEnv:
             values=[float(value) for value in values],
             index=1.0,
             peak=1.0,
+            mdd=0.0,
+            score_state=None,  # type: ignore[arg-type]  # set once the baseline series exists
         )
         self._move_market(state)
         return state
+
+    def _synthetic_prices(self, rows: int) -> np.ndarray:
+        """Prices at month ends 0..rows-1, starting at ``_START_PRICE``."""
+        growth = np.cumprod(1 + self._returns[: rows - 1, :2], axis=0)
+        return _START_PRICE * np.vstack([np.ones(2), growth])
+
+    def _net_baseline(
+        self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str, rows: int
+    ) -> Holdings:
+        """Net baseline over month ends 0..rows-1 with the same prices and dividends as the agent."""
+        prices = self._synthetic_prices(rows)
+        dividends = np.vstack([np.zeros(2), self._returns[: rows - 1, 2:] * prices[:-1]])
+        dates = self._dates[:rows]
+        return simulate_net_holdings(
+            settings_path,
+            drag_settings_path,
+            market_data=pd.DataFrame(prices, index=dates, columns=list(tickers)),
+            dividends=pd.DataFrame(dividends, index=dates, columns=list(tickers)),
+            dividend_pay_lag_days=0,
+        )
+
+    def _baseline_series(
+        self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str
+    ) -> np.ndarray:
+        """Baseline value ``B_k`` for k = 0..n, in the agent's convention (before the month's contribution).
+
+        The net baseline is run over the full path. Up to the end of warm-up it equals the agent. After
+        that, ``B_k = (B_(k-1) + c) * growth_k`` with ``growth_k = (history_k - c) / history_(k-1)``, so the
+        baseline continues from the agent's end-of-warm-up value, with its own monthly returns.
+        """
+        history = self._net_baseline(tickers, settings_path, drag_settings_path, len(self._returns) + 1)
+        history = history.history.to_numpy(dtype=float)
+        start = self._initial.month
+        series = np.array(self._initial.values + [0.0] * (len(history) - len(self._initial.values)))
+        for k in range(start + 1, len(history)):
+            if history[k - 1] <= 0:
+                raise ValueError(f"The baseline value is not positive at month {k - 1}")
+            series[k] = (series[k - 1] + self._contribution) * (history[k] - self._contribution) / history[k - 1]
+        return series
 
     def _move_market(self, state: _State) -> float:
         """Advance ``state`` through the next month and return the dividend tax."""
@@ -354,6 +403,17 @@ class PortfolioEnv:
             raise ValueError("The drawdown is undefined for an empty portfolio")
         state.index *= state.values[-1] / invested
         state.peak = max(state.peak, state.index)
+        state.mdd = running_mdd(state.mdd, state.index, state.peak)
+        new = ScoreState(
+            portfolio_value=state.values[-1],
+            baseline_value=float(self._baseline_values[state.month]),
+            index=state.index,
+            peak=state.peak,
+            mdd=state.mdd,
+            contribution=self._contribution,
+        )
+        reward = score(state.score_state, new)
+        state.score_state = new
 
         observation = self._observe(state)
         self._state = state
@@ -366,4 +426,5 @@ class PortfolioEnv:
             taxes=costs["taxes"] + dividend_tax,
             fees=costs["fees"],
             date=self._dates[state.month],
+            reward=reward,
         )
