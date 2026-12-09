@@ -1,3 +1,3 @@
 excess_return_weight: 100
-delta_mdd_weight: 1
+delta_mdd_weight: 20
 wipeout_floor: -25
