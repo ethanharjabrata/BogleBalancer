@@ -1,7 +1,9 @@
 """Two-asset contribution-funded baseline portfolio simulation."""
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -45,10 +47,15 @@ class Holdings:
         """Asset weights over tradable value (cash and shares, excluding receivable), as used by the drift check."""
         return self.values / (self.cash + self.values.sum())
 
+@lru_cache(maxsize=32)
+def _read_yaml(resolved: str, mtime_ns: int) -> Any:
+    """Parse one YAML file. ``mtime_ns`` is part of the key, so editing the file invalidates the entry."""
+    with Path(resolved).open(encoding="utf-8") as stream: return yaml.safe_load(stream)
+
 def load_settings(config_path: Path | str = SETTINGS_PATH) -> dict[str, Any]:
-    """Safely read a YAML mapping."""
+    """Safely read a YAML mapping. Reads are cached per path and modification time; callers get a private copy."""
     try:
-        with Path(config_path).open(encoding="utf-8") as stream: result = yaml.safe_load(stream)
+        path = Path(config_path).resolve(); result = copy.deepcopy(_read_yaml(str(path), path.stat().st_mtime_ns))
     except FileNotFoundError as exc: raise ValueError(f"Baseline settings file does not exist: {config_path}") from exc
     if not isinstance(result, dict): raise ValueError("Baseline settings must be a YAML mapping")
     return result

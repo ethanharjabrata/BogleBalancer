@@ -182,6 +182,7 @@ class PortfolioEnv:
         if config.inflow_frequency != "monthly":
             raise ValueError(f"inflows.frequency must be 'monthly', got {config.inflow_frequency!r}")
         self._contribution = config.inflow_value
+        self._baseline_weights = config.weights
         self._profile = _tax_profile(drag_settings_path)
         self._initial = self._warm_up(config.tickers, settings_path, drag_settings_path)
         self._baseline_values = self._baseline_series(config.tickers, settings_path, drag_settings_path)
@@ -371,6 +372,49 @@ class PortfolioEnv:
         if not np.isfinite(observation).all():
             raise ValueError(f"Observation is not finite: {dict(zip(STATE_FEATURES, observation, strict=True))}")
         return observation
+
+    @property
+    def baseline_values(self) -> np.ndarray:
+        """Copy of the baseline value ``B_k`` for k = 0..n, in the agent's convention."""
+        return self._baseline_values.copy()
+
+    @property
+    def dates(self) -> pd.DatetimeIndex:
+        """Month ends 0..n."""
+        return self._dates.copy()
+
+    @property
+    def episode_length(self) -> int:
+        """Number of steps in an episode."""
+        return len(self._returns) - WARMUP_MONTHS
+
+    @property
+    def month(self) -> int:
+        """Index of the current month end (before ``reset`` it is the end of warm-up)."""
+        return (self._state or self._initial).month
+
+    @property
+    def value(self) -> float:
+        """Current portfolio value ``V_k``."""
+        return (self._state or self._initial).values[-1]
+
+    def post_cashflow_drift(self) -> float:
+        """Largest absolute gap between current and baseline target weights after the next cash flow.
+
+        The coming month's contribution and unpaid dividends are invested toward the baseline weights
+        on a copy of the state (no sale), as in the first half of ``_trade``; this is the drift the
+        baseline's own check sees. Uses current information only. ``0.0`` once the data has ended.
+        """
+        state = (self._state or self._initial).copy()
+        if state.month >= len(self._returns):
+            return 0.0
+        state.cash += self._contribution + state.unpaid
+        state.unpaid = 0.0
+        self._buy_deficits(state, self._baseline_weights, self._dates[state.month], {"taxes": 0.0, "fees": 0.0})
+        total = state.cash + float(state.shares @ state.prices)
+        if total <= 0:
+            return 0.0
+        return float(np.max(np.abs(state.shares * state.prices / total - self._baseline_weights)))
 
     def reset(self) -> np.ndarray:
         """Restore the end-of-warm-up state and return the first observation."""

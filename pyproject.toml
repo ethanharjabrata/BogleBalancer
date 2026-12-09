@@ -35,5 +35,6 @@ dev = [
 
 [tool.pytest.ini_options]
 markers = [
+    "slow: slow smoke test, skipped unless run with -m slow",
     "overly_specific: relies on a value that may change as market data changes",
 ]

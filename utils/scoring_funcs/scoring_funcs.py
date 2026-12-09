@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from numbers import Real
 from pathlib import Path
 
@@ -90,7 +91,14 @@ def _number(config: dict, key: str, path: Path | str) -> float:
 
 
 def _load_weights(config_path: Path | str) -> _Weights:
-    with open(config_path, encoding="utf-8") as file:
+    """Read the weights. Cached per path and modification time; ``_Weights`` is frozen."""
+    resolved = Path(config_path).resolve()
+    return _load_weights_cached(str(resolved), resolved.stat().st_mtime_ns, str(config_path))
+
+
+@lru_cache(maxsize=32)
+def _load_weights_cached(resolved: str, mtime_ns: int, config_path: str) -> _Weights:
+    with open(resolved, encoding="utf-8") as file:
         config = yaml.safe_load(file)
     if not isinstance(config, dict):
         raise TypeError(f"{config_path}: expected a mapping of weights")
