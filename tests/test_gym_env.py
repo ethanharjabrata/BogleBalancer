@@ -6,7 +6,7 @@ import pytest
 import yaml
 from gymnasium.utils.env_checker import check_env as gymnasium_check_env
 from stable_baselines3.common.env_checker import check_env as sb3_check_env
-from test_data_loader import PERIODS, make_loader
+from test_data_loader import PERIODS
 
 from strategies.baseline import DRAG_SETTINGS_PATH, SETTINGS_PATH
 from utils.portfolio_env.gym_env import BogleBalancerEnv, decode_action, make_env
@@ -18,11 +18,6 @@ from utils.portfolio_env.portfolio_env import (
 from utils.scoring_funcs.scoring_funcs import CONFIG_PATH as SCORING_CONFIG_PATH
 
 EPISODE = 24  # short training episodes keep the tests quick; the length is a constructor argument
-
-
-@pytest.fixture(scope="module")
-def loader(tmp_path_factory):
-    return make_loader(tmp_path_factory.mktemp("loader"))
 
 
 def split_months(mode):

@@ -23,12 +23,24 @@ rl_ppo:
   # number of validation episodes with 0 improvement before early stopping
   patience: 5
   # number of episodes before running a quick validation run with frozen weights
-  validation_frequency: 200
+  validation_frequency: 600
   # minimum number of episodes before early stopping is permitted
   min_episodes: 2000
   random_seed: 42
   # minimum amount by which the score must improve to reset patience
   min_delta: 0
+  # number of parallel training environments; null means the CPU core count
+  n_envs: null
+  # ranges for future hyperparameter tuning. Until tuning exists, min must equal max
+  hyperparameters:
+    learning_rate: {min: 0.0003, max: 0.0003}
+    # rollout length per environment
+    n_steps: {min: 2048, max: 2048}
+    batch_size: {min: 64, max: 64}
+    gamma: {min: 0.99, max: 0.99}
+    ent_coef: {min: 0.0, max: 0.0}
+    # hidden layer widths, used for both the policy and value networks
+    net_arch: {min: [64, 64], max: [64, 64]}
 
 
 
