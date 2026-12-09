@@ -1,5 +1,7 @@
 # Big files
 *.csv
+models/*
+
 
 # Scratch files
 implementation-notes.md
