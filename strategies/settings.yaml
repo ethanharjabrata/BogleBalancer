@@ -19,7 +19,7 @@ baseline:
   rebalance_threshold: 0.05
 rl_ppo:
   # maximum number of episodes to be used for training
-  max_episodes: 50000
+  max_episodes: 100000
   # number of validation episodes with 0 improvement before early stopping
   patience: 5
   # number of episodes before running a quick validation run with frozen weights
