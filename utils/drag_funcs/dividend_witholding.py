@@ -1,3 +1,4 @@
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -8,7 +9,9 @@ from .capital_gains import TaxProfile, calculate_niit_tax
 SETTINGS_PATH = Path(__file__).with_name("settings.yaml")
 
 
+@cache
 def _configured_function() -> str:
+	"""The configured function name. Read once per process; ``_configured_function.cache_clear()`` re-reads it."""
 	with SETTINGS_PATH.open(encoding="utf-8") as settings_file:
 		settings = yaml.safe_load(settings_file) or {}
 	return settings.get("dividend_witholding_func", "us_investor")

@@ -115,9 +115,9 @@ class BogleBalancerEnv(gymnasium.Env):
     def _info(self) -> dict[str, Any]:
         inner = self._inner
         return {
-            "date": inner.dates[inner.month].date().isoformat(),
+            "date": inner.current_date.date().isoformat(),
             "value": float(inner.value),
-            "baseline_value": float(inner.baseline_values[inner.month]),
+            "baseline_value": inner.current_baseline_value,
             "post_cashflow_drift": float(inner.post_cashflow_drift()),
         }
 

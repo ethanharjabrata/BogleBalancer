@@ -1,14 +1,19 @@
+from copy import deepcopy
+
 import numpy as np
 import pandas as pd
 import pytest
 import yaml
+from scipy.optimize import brentq
 
 from strategies.baseline import simulate_net_holdings
 from utils.data_loader.data_loader import RETURN_COLUMNS, EvaluationData, ReturnData
 from utils.data_loader.sampling import SampledPath
+from utils.portfolio_env import portfolio_env
 from utils.portfolio_env.portfolio_env import (
     STATE_FEATURES,
     PortfolioEnv,
+    _trailing_irr,
     validate_action,
 )
 
@@ -437,3 +442,112 @@ def test_running_mdd_is_carried_and_reset(settings):
     assert previous > 0
     env.reset()
     assert env._state.mdd == 0.0
+
+
+# --- Non-copying accessors ---
+
+def test_current_date_and_baseline_value_follow_the_month(settings):
+    env = _env(_random_returns(18, seed=3), settings)
+
+    def check():
+        assert env.current_date == env.dates[env.month]
+        assert env.current_baseline_value == env.baseline_values[env.month]
+        assert type(env.current_baseline_value) is float
+
+    check()  # before the first reset
+    env.reset()
+    check()
+    done = False
+    while not done:
+        done = env.step(_action(0.6, 0)).done
+        check()
+    env.reset()
+    check()
+
+
+# --- Trailing IRR ---
+
+def _reference_irr(start_value, contribution, end_value):
+    """The solve with the objective written out term by term."""
+    def surplus(growth):
+        return start_value * growth**12 + contribution * sum(growth**j for j in range(1, 13)) - end_value
+
+    upper = 2.0
+    while surplus(upper) < 0 and upper < 1e12:
+        upper *= 2
+    return brentq(surplus, 0.0, upper, xtol=1e-14) ** 12 - 1
+
+
+@pytest.mark.parametrize(
+    ("start_value", "contribution", "end_value"),
+    [
+        (12_000, 1000, 25_500),
+        (12_000, 1000, 24_000),  # flat
+        (12_000, 1000, 9_000),  # loss
+        (12_000, 1000, 1),  # nearly wiped out
+        (12_000, 1000, 500_000),  # large gain
+        (0, 1000, 13_000),  # zero start value
+        (0, 1000, 4_000),
+        (12_000, 0, 15_000),  # zero contribution
+        (12_000, 0, 6_000),
+        (5_000_000, 1000, 5_100_000),
+        (1, 1000, 20_000),
+    ],
+)
+def test_trailing_irr_matches_the_reference_solve(start_value, contribution, end_value):
+    expected = _reference_irr(start_value, contribution, end_value)
+    assert _trailing_irr(start_value, contribution, end_value) == pytest.approx(expected, rel=0, abs=1e-4)
+
+
+# --- Lot copying and atomicity ---
+
+def _env_with_a_gain(settings):
+    """Equity far above a 50% target with an untaxed gain, so a rebalance sells and edits a lot."""
+    env = _env(_returns(), settings)
+    _set_position(env, 8000, 2000, equity_basis=4000)
+    return env
+
+
+@pytest.mark.parametrize("hold", [1, 0])
+def test_a_failure_after_the_trade_leaves_the_lots_unchanged(settings, monkeypatch, hold):
+    env = _env_with_a_gain(settings)
+    state = env._state
+    lots, shares, values = deepcopy(state.lots), state.shares.copy(), list(state.values)
+
+    def fail(*args):
+        raise RuntimeError("scoring failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(portfolio_env, "score_with", fail)
+        with pytest.raises(RuntimeError, match="scoring failed"):
+            env.step(_action(0.5, hold))
+
+    assert env._state is state
+    assert state.lots == lots
+    np.testing.assert_array_equal(state.shares, shares)
+    assert state.values == values
+    _assert_same_result(env.step(_action(0.5, hold)), _env_with_a_gain(settings).step(_action(0.5, hold)))
+
+
+@pytest.mark.parametrize("hold", [1, 0])
+def test_a_step_does_not_change_the_lots_of_the_previous_state(settings, hold):
+    env = _env_with_a_gain(settings)
+    previous = env._state
+    lots = deepcopy(previous.lots)
+    result = env.step(_action(0.5, hold))
+    assert result.rebalanced is (hold == 0)  # the rebalance really sells
+    assert previous.lots == lots
+    assert env._state.lots != lots
+
+
+def test_reset_after_an_episode_restores_the_original_lots(settings):
+    env = _env(_random_returns(48, seed=8), settings)
+    env.reset()
+    original = deepcopy(env._state.lots)
+    results = []
+    while not results or not results[-1].done:
+        hold = len(results) % 2
+        results.append(env.step(_action(0.9 if len(results) % 4 < 2 else 0.2, hold)))
+    assert any(result.rebalanced for result in results)
+    env.reset()
+    assert env._state.lots == original

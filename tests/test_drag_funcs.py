@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from utils.drag_funcs import brokerage_fees, capital_gains, dividend_witholding
 from utils.drag_funcs.brokerage_fees import calculate_brokerage_fees
 from utils.drag_funcs.capital_gains import TaxProfile, calculate_capital_gains_tax
 from utils.drag_funcs.dividend_witholding import calculate_dividend_tax
@@ -12,6 +13,17 @@ PROFILE = TaxProfile(
     magi=40_000,
     state_tax_rate=0.05,
 )
+
+
+@pytest.fixture(autouse=True)
+def clear_dispatch_caches():
+    """Each test reads the settings afresh, so test order cannot leak state."""
+    modules = (brokerage_fees, capital_gains, dividend_witholding)
+    for module in modules:
+        module._configured_function.cache_clear()
+    yield
+    for module in modules:
+        module._configured_function.cache_clear()
 
 
 def test_us_investor_brokerage_has_no_fee():

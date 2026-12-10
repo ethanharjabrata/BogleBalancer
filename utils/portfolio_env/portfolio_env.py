@@ -22,15 +22,21 @@ from strategies.baseline import (
     Holdings,
     _buy,
     _sell,
+    _simulate_net_holdings_with_snapshot,
     _tax_profile,
     _validate_config,
     load_settings,
-    simulate_net_holdings,
 )
 from utils.data_loader.data_loader import RETURN_COLUMNS, EvaluationData
 from utils.data_loader.sampling import SampledPath
 from utils.drag_funcs.dividend_witholding import calculate_dividend_tax
-from utils.scoring_funcs.scoring_funcs import ScoreState, running_mdd, score
+from utils.scoring_funcs.scoring_funcs import (
+    CONFIG_PATH,
+    ScoreState,
+    _load_weights,
+    running_mdd,
+    score_with,
+)
 
 STATE_FEATURES = (
     "equity_weight",
@@ -76,14 +82,15 @@ class _State:
     mdd: float  # running maximum drawdown of the index
     score_state: ScoreState  # snapshot at the last month end, the ``prev`` of the next score
 
-    def copy(self) -> _State:
+    def copy(self, *, copy_lots: bool = True) -> _State:
+        """Independent copy. With ``copy_lots=False`` the lot lists are new but share the lot dicts."""
         return _State(
             self.month,
             self.shares.copy(),
             self.prices.copy(),
             self.cash,
             self.unpaid,
-            [[dict(lot) for lot in asset] for asset in self.lots],
+            [[dict(lot) for lot in asset] if copy_lots else list(asset) for asset in self.lots],
             self.months_since_rebalance,
             list(self.values),
             self.index,
@@ -143,7 +150,10 @@ def _trailing_irr(start_value: float, contribution: float, end_value: float) -> 
         raise ValueError("The IRR is undefined: nothing was invested in the trailing window")
 
     def surplus(growth: float) -> float:  # growth = 1 + monthly rate
-        return start_value * growth**12 + contribution * sum(growth**j for j in range(1, 13)) - end_value
+        annuity = 0.0  # growth + growth**2 + ... + growth**12, by Horner's rule
+        for _ in range(12):
+            annuity = (annuity + 1.0) * growth
+        return start_value * growth**12 + contribution * annuity - end_value
 
     upper = 2.0
     while surplus(upper) < 0 and upper < 1e12:
@@ -177,6 +187,7 @@ class PortfolioEnv:
             raise ValueError("Returns must be finite, with price returns above -1 and non-negative yields")
         self._returns = values
         self._dates = pd.DatetimeIndex(dates)
+        self._date_list = list(self._dates)  # indexing this does not box a new Timestamp each time
 
         config = _validate_config(load_settings(settings_path))
         if config.inflow_frequency != "monthly":
@@ -184,8 +195,11 @@ class PortfolioEnv:
         self._contribution = config.inflow_value
         self._baseline_weights = config.weights
         self._profile = _tax_profile(drag_settings_path)
-        self._initial = self._warm_up(config.tickers, settings_path, drag_settings_path)
-        self._baseline_values = self._baseline_series(config.tickers, settings_path, drag_settings_path)
+        # Loaded once: an edit to the scoring config takes effect when the next env is built.
+        self._score_weights = _load_weights(CONFIG_PATH)
+        warmup, full_path = self._net_baseline(config.tickers, settings_path, drag_settings_path)
+        self._initial = self._warm_up(config.tickers, warmup)
+        self._baseline_values = self._baseline_series(full_path)
         self._initial.score_state = ScoreState(
             portfolio_value=self._initial.values[-1],
             baseline_value=self._baseline_values[self._initial.month],
@@ -237,12 +251,9 @@ class PortfolioEnv:
         })
         return result[1], result[3]
 
-    def _warm_up(
-        self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str
-    ) -> _State:
-        """Run the net baseline on month ends 0..11, then apply month 12's market move."""
+    def _warm_up(self, tickers: tuple[str, str], holdings: Holdings) -> _State:
+        """Take the net baseline's ``holdings`` at month end 11, then apply month 12's market move."""
         prices = self._synthetic_prices(WARMUP_MONTHS)
-        holdings = self._net_baseline(tickers, settings_path, drag_settings_path, WARMUP_MONTHS)
         values = [0.0, *(holdings.history.to_numpy()[1:] - self._contribution)]
         state = _State(
             month=WARMUP_MONTHS - 1,
@@ -267,31 +278,33 @@ class PortfolioEnv:
         return _START_PRICE * np.vstack([np.ones(2), growth])
 
     def _net_baseline(
-        self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str, rows: int
-    ) -> Holdings:
-        """Net baseline over month ends 0..rows-1 with the same prices and dividends as the agent."""
+        self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str
+    ) -> tuple[Holdings, Holdings]:
+        """Net baseline over the full path, with the same prices and dividends as the agent.
+
+        Returns the holdings at the last warm-up row (month end 11) and at the end of the path.
+        """
+        rows = len(self._returns) + 1
         prices = self._synthetic_prices(rows)
         dividends = np.vstack([np.zeros(2), self._returns[: rows - 1, 2:] * prices[:-1]])
         dates = self._dates[:rows]
-        return simulate_net_holdings(
+        return _simulate_net_holdings_with_snapshot(
             settings_path,
             drag_settings_path,
+            snapshot_at=WARMUP_MONTHS - 1,
             market_data=pd.DataFrame(prices, index=dates, columns=list(tickers)),
             dividends=pd.DataFrame(dividends, index=dates, columns=list(tickers)),
             dividend_pay_lag_days=0,
         )
 
-    def _baseline_series(
-        self, tickers: tuple[str, str], settings_path: Path | str, drag_settings_path: Path | str
-    ) -> np.ndarray:
+    def _baseline_series(self, full_path: Holdings) -> np.ndarray:
         """Baseline value ``B_k`` for k = 0..n, in the agent's convention (before the month's contribution).
 
-        The net baseline is run over the full path. Up to the end of warm-up it equals the agent. After
+        ``full_path`` is the net baseline run over the full path. Up to the end of warm-up it equals the agent. After
         that, ``B_k = (B_(k-1) + c) * growth_k`` with ``growth_k = (history_k - c) / history_(k-1)``, so the
         baseline continues from the agent's end-of-warm-up value, with its own monthly returns.
         """
-        history = self._net_baseline(tickers, settings_path, drag_settings_path, len(self._returns) + 1)
-        history = history.history.to_numpy(dtype=float)
+        history = full_path.history.to_numpy(dtype=float)
         start = self._initial.month
         series = np.array(self._initial.values + [0.0] * (len(history) - len(self._initial.values)))
         for k in range(start + 1, len(history)):
@@ -313,7 +326,7 @@ class PortfolioEnv:
     def _trade(self, state: _State, target: float, hold: bool) -> tuple[bool, dict[str, float]]:
         """Invest the cash flow toward the target, then rebalance unless holding."""
         weights = np.array([target, 1 - target])
-        date = self._dates[state.month]
+        date = self._date_list[state.month]
         costs = {"taxes": 0.0, "fees": 0.0}
         state.cash += self._contribution + state.unpaid
         state.unpaid = 0.0
@@ -343,13 +356,28 @@ class PortfolioEnv:
         total: float | None = None,
     ) -> None:
         """Spend cash on the assets below ``total * weights``. Never sells."""
+        state.cash = PortfolioEnv._buy_toward(
+            state.shares, state.cash, state.prices, weights, state.lots, date, costs, total
+        )
+
+    @staticmethod
+    def _buy_toward(
+        shares: np.ndarray,
+        cash: float,
+        prices: np.ndarray,
+        weights: np.ndarray,
+        lots: list[list[dict[str, Any]]] | None,
+        date: pd.Timestamp,
+        costs: dict[str, float] | None,
+        total: float | None = None,
+    ) -> float:
+        """``_buy_deficits`` on bare values: updates ``shares`` (and ``lots``) and returns the remaining cash."""
         if total is None:
-            total = state.cash + float(state.shares @ state.prices)
-        deficits = np.maximum(total * weights - state.shares * state.prices, 0.0)
-        if state.cash > 0 and deficits.sum() > 0:
-            state.cash = _buy(
-                state.shares, state.cash, state.prices, deficits / deficits.sum(), state.lots, date, True, costs
-            )
+            total = cash + float(shares @ prices)
+        deficits = np.maximum(total * weights - shares * prices, 0.0)
+        if cash > 0 and deficits.sum() > 0:
+            cash = _buy(shares, cash, prices, deficits / deficits.sum(), lots, date, True, costs)
+        return cash
 
     def _observe(self, state: _State) -> np.ndarray:
         equity = state.shares * state.prices
@@ -384,6 +412,16 @@ class PortfolioEnv:
         return self._dates.copy()
 
     @property
+    def current_date(self) -> pd.Timestamp:
+        """``dates[month]``, without copying the index."""
+        return self._date_list[self.month]
+
+    @property
+    def current_baseline_value(self) -> float:
+        """``baseline_values[month]``, without copying the array."""
+        return float(self._baseline_values[self.month])
+
+    @property
     def episode_length(self) -> int:
         """Number of steps in an episode."""
         return len(self._returns) - WARMUP_MONTHS
@@ -402,19 +440,26 @@ class PortfolioEnv:
         """Largest absolute gap between current and baseline target weights after the next cash flow.
 
         The coming month's contribution and unpaid dividends are invested toward the baseline weights
-        on a copy of the state (no sale), as in the first half of ``_trade``; this is the drift the
+        on a copy of the holdings (no sale), as in the first half of ``_trade``; this is the drift the
         baseline's own check sees. Uses current information only. ``0.0`` once the data has ended.
         """
-        state = (self._state or self._initial).copy()
+        state = self._state or self._initial
         if state.month >= len(self._returns):
             return 0.0
-        state.cash += self._contribution + state.unpaid
-        state.unpaid = 0.0
-        self._buy_deficits(state, self._baseline_weights, self._dates[state.month], {"taxes": 0.0, "fees": 0.0})
-        total = state.cash + float(state.shares @ state.prices)
+        shares = state.shares.copy()
+        cash = self._buy_toward(  # lots=None: buying only appends lots, so the shares and cash are unaffected
+            shares,
+            state.cash + (self._contribution + state.unpaid),
+            state.prices,
+            self._baseline_weights,
+            None,
+            self._date_list[state.month],
+            None,
+        )
+        total = cash + float(shares @ state.prices)
         if total <= 0:
             return 0.0
-        return float(np.max(np.abs(state.shares * state.prices / total - self._baseline_weights)))
+        return float(np.max(np.abs(shares * state.prices / total - self._baseline_weights)))
 
     def reset(self) -> np.ndarray:
         """Restore the end-of-warm-up state and return the first observation."""
@@ -436,7 +481,9 @@ class PortfolioEnv:
             raise RuntimeError("The episode is done; call reset()")
 
         # Work on a copy so that a failure part-way leaves the environment unchanged.
-        state = self._state.copy()
+        # ``_sell`` is the only code that mutates an existing lot dict, and it never runs on a hold,
+        # so a hold step can share the dicts. If anything else starts mutating them, copy them always.
+        state = self._state.copy(copy_lots=not hold)
         rebalanced, costs = self._trade(state, target, hold)
         state.months_since_rebalance = 1 if rebalanced else state.months_since_rebalance + 1
 
@@ -456,7 +503,7 @@ class PortfolioEnv:
             mdd=state.mdd,
             contribution=self._contribution,
         )
-        reward = score(state.score_state, new)
+        reward = score_with(state.score_state, new, self._score_weights)
         state.score_state = new
 
         observation = self._observe(state)
@@ -469,6 +516,6 @@ class PortfolioEnv:
             rebalanced=rebalanced,
             taxes=costs["taxes"] + dividend_tax,
             fees=costs["fees"],
-            date=self._dates[state.month],
+            date=self._date_list[state.month],
             reward=reward,
         )

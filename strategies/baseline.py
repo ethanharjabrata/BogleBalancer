@@ -167,14 +167,35 @@ def _sell(shares, cash, prices, targets, lots, date, profile, costs=None):
         if costs is not None: costs["fees"] += fee; costs["taxes"] += tax
     return cash
 
-def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: TaxProfile | None) -> tuple[pd.Series, Holdings]:
+def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: TaxProfile | None, *, snapshot_at: int | None = None) -> tuple[pd.Series, Holdings] | tuple[pd.Series, Holdings, Holdings]:
+    """Simulate over ``prices``. Returns ``(history, final_holdings)``.
+
+    With ``snapshot_at``, also returns the holdings at the end of that row: what a run on rows ``0..snapshot_at`` would have ended with.
+    """
+    if snapshot_at is not None and not 0 <= snapshot_at < len(prices): raise ValueError(f"snapshot_at must be a row of the price data, got {snapshot_at}")
     dates = prices.index; rebalances, inflows = set(eligible_dates(dates, cfg.rebalance_frequency)), set(eligible_dates(dates, cfg.inflow_frequency)); shares = np.zeros(2); cash = 0.; lots = [[], []] if profile else None; history=[]; rebalance_date = dates[0]  # the initial purchase
     pending: dict[int, list[tuple[int, float]]] = {}  # pay-date position -> (asset, post-tax amount)
-    for position, (date, row) in enumerate(prices.iterrows()):
-        price = row.to_numpy(float)
+    tickers = list(cfg.tickers); name = "net_portfolio_value" if profile else "gross_portfolio_value"; snapshot = None
+
+    def holdings_at(position: int, price: np.ndarray) -> Holdings:
+        """Copy of the position at the end of row ``position``; later rows cannot change it."""
+        as_of = dates[position]
+        receivable = sum(amount for payments in pending.values() for _, amount in payments)
+        last_rebalance = 12*(as_of.year - rebalance_date.year) + as_of.month - rebalance_date.month + 1
+        series = pd.Series(history,index=dates[:position+1],dtype=float,name=name)
+        remaining = {ticker: [dict(lot) for lot in lots[i]] if lots is not None else [] for i, ticker in enumerate(tickers)}
+        return Holdings(pd.Timestamp(as_of), pd.Series(shares.copy(),index=tickers,dtype=float), pd.Series(shares*price,index=tickers,dtype=float), float(cash), float(receivable), last_rebalance, series, remaining)
+
+    # Plain arrays and a dict: per-row pandas lookups would dominate the run time.
+    price_array = np.ascontiguousarray(prices.to_numpy(float))
+    dividend_rows = dict(zip(dividends.index, dividends.to_numpy(float)))
+    duplicated_dividend_dates = set(dividends.index[dividends.index.duplicated()])
+    for position, date in enumerate(dates):
+        price = price_array[position]
         # Entitlement is fixed on the ex-date, from the shares held before that day's trades.
-        if date in dividends.index:
-            for i, dividend in enumerate(dividends.loc[date].to_numpy(float)):
+        if date in dividend_rows:
+            if date in duplicated_dividend_dates: raise ValueError(f"Dividend dates must be unique; {date} appears more than once")
+            for i, dividend in enumerate(dividend_rows[date]):
                 gross = shares[i]*dividend
                 if gross > 0:
                     post = calculate_dividend_tax({"dividend_amount":gross, "is_qualified":True, "is_foreign":False, "foreign_withholding_rate":0., "tax_profile":profile})[1] if profile else gross
@@ -191,13 +212,10 @@ def _run(prices: pd.DataFrame, dividends: pd.DataFrame, cfg: _Config, profile: T
         # Declared but unpaid dividends are owned (so they count in value) but cannot be traded yet.
         receivable = sum(amount for payments in pending.values() for _, amount in payments)
         history.append(cash+receivable+float(shares@price))
-    receivable = sum(amount for payments in pending.values() for _, amount in payments)
-    tickers = list(cfg.tickers)
-    last_rebalance = 12*(dates[-1].year - rebalance_date.year) + dates[-1].month - rebalance_date.month + 1
-    series = pd.Series(history,index=dates,dtype=float,name="net_portfolio_value" if profile else "gross_portfolio_value")
-    remaining = {ticker: [dict(lot) for lot in lots[i]] if lots is not None else [] for i, ticker in enumerate(tickers)}
-    holdings = Holdings(pd.Timestamp(dates[-1]), pd.Series(shares,index=tickers,dtype=float), pd.Series(shares*price,index=tickers,dtype=float), float(cash), float(receivable), last_rebalance, series, remaining)
-    return series, holdings
+        if position == snapshot_at: snapshot = holdings_at(position, price)
+    holdings = holdings_at(len(dates) - 1, price)
+    if snapshot is None: return holdings.history, holdings
+    return holdings.history, holdings, snapshot
 
 def _prepare(config_path, drag_config_path, rebalance_threshold, market_data, dividends, dividend_pay_lag_days=None):
     cfg = _validate_config(load_settings(config_path), rebalance_threshold, dividend_pay_lag_days); profile = _tax_profile(drag_config_path)
@@ -210,6 +228,16 @@ def simulate_baseline(config_path: Path | str = SETTINGS_PATH, drag_config_path:
     gross, _ = _run(prices,events,cfg,None); net, _ = _run(prices,events,cfg,profile)
     if gross.empty or net.empty or gross.isna().any() or net.isna().any(): raise ValueError("Simulation produced an invalid empty or missing history")
     return gross, net
+
+def _simulate_net_holdings_with_snapshot(config_path: Path | str, drag_config_path: Path | str, *, snapshot_at: int, market_data: pd.DataFrame, dividends: pd.DataFrame | None = None, dividend_pay_lag_days: int | None = None) -> tuple[Holdings, Holdings]:
+    """``(holdings at the end of row snapshot_at, holdings at the last date)`` from one net simulation.
+
+    The first equals ``simulate_net_holdings`` on rows ``0..snapshot_at`` alone, because the simulation never looks ahead.
+    """
+    cfg, profile, prices, events = _prepare(config_path, drag_config_path, None, market_data, dividends, dividend_pay_lag_days)
+    _, holdings, snapshot = _run(prices,events,cfg,profile,snapshot_at=snapshot_at)
+    if holdings.history.isna().any(): raise ValueError("Simulation produced an invalid missing history")
+    return snapshot, holdings
 
 def simulate_net_holdings(config_path: Path | str = SETTINGS_PATH, drag_config_path: Path | str = DRAG_SETTINGS_PATH, *, rebalance_threshold: float | None = None, market_data: pd.DataFrame | None = None, dividends: pd.DataFrame | None = None, dividend_pay_lag_days: int | None = None) -> Holdings:
     """Return the net-of-tax holdings at the last date, using the same inputs and net simulation as ``simulate_baseline``.

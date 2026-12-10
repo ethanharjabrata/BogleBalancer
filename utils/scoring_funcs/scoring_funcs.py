@@ -118,6 +118,10 @@ def _load_weights_cached(resolved: str, mtime_ns: int, config_path: str) -> _Wei
 
 def score(prev: ScoreState, new: ScoreState, config_path: Path | str = CONFIG_PATH) -> float:
     """Reward for the step from ``prev`` to ``new``, floored at ``wipeout_floor``."""
-    weights = _load_weights(config_path)
+    return score_with(prev, new, _load_weights(config_path))
+
+
+def score_with(prev: ScoreState, new: ScoreState, weights: _Weights) -> float:
+    """``score`` with weights that are already loaded, so nothing touches the file system."""
     raw = weights.excess_return * _log_excess_return(prev, new) - weights.delta_mdd * _delta_max_drawdown(prev, new)
     return float(max(raw, weights.wipeout_floor))

@@ -1,3 +1,4 @@
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -6,7 +7,9 @@ import yaml
 SETTINGS_PATH = Path(__file__).with_name("settings.yaml")
 
 
+@cache
 def _configured_function() -> str:
+	"""The configured function name. Read once per process; ``_configured_function.cache_clear()`` re-reads it."""
 	with SETTINGS_PATH.open(encoding="utf-8") as settings_file:
 		settings = yaml.safe_load(settings_file) or {}
 	return settings.get("brokerage_fee_func", "us_investor")

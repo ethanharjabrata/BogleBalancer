@@ -2,7 +2,12 @@ import pandas as pd
 import pytest
 import yaml
 
-from strategies.baseline import simulate_baseline, simulate_net_holdings
+from strategies.baseline import (
+    DRAG_SETTINGS_PATH,
+    _simulate_net_holdings_with_snapshot,
+    simulate_baseline,
+    simulate_net_holdings,
+)
 
 
 def _write_config(path, inflow_frequency="yearly", rebalance_threshold=0.01):
@@ -83,3 +88,61 @@ def test_months_since_rebalance_over_twelve_month_warmup(tmp_path, jump_month, e
     prices = pd.DataFrame({"AAA": equity, "BBB": [100] * 12}, index=dates)
     holdings = simulate_net_holdings(path, market_data=prices)
     assert holdings.last_rebalance == expected
+
+
+def _assert_identical_holdings(actual, expected):
+    assert actual.as_of == expected.as_of
+    pd.testing.assert_series_equal(actual.shares, expected.shares, check_exact=True)
+    pd.testing.assert_series_equal(actual.values, expected.values, check_exact=True)
+    assert actual.cash == expected.cash
+    assert actual.receivable == expected.receivable
+    assert actual.last_rebalance == expected.last_rebalance
+    assert actual.lots == expected.lots
+    pd.testing.assert_series_equal(actual.history, expected.history, check_exact=True, check_freq=False)
+
+
+@pytest.mark.parametrize("pay_lag", [0, 1])
+def test_snapshot_equals_a_run_on_the_prefix(tmp_path, pay_lag):
+    path = _write_config(tmp_path / "settings.yaml", inflow_frequency="monthly", rebalance_threshold=0.05)
+    dates = pd.date_range("2024-01-31", periods=24, freq="ME")
+    # A jump in month 6 forces a warm-up rebalance; the fall in month 15 forces trades after the snapshot.
+    equity = [100.0] * 5 + [160.0] * 9 + [80.0] * 10
+    prices = pd.DataFrame({"AAA": equity, "BBB": [100.0] * 24}, index=dates)
+    dividends = pd.DataFrame({"AAA": [0.0] * 24, "BBB": [0.0] * 24}, index=dates)
+    dividends.iloc[[2, 11, 17], :] = [1.0, 0.5]  # row 11 is the snapshot row
+    data = {"market_data": prices, "dividends": dividends, "dividend_pay_lag_days": pay_lag}
+
+    snapshot, full = _simulate_net_holdings_with_snapshot(path, DRAG_SETTINGS_PATH, snapshot_at=11, **data)
+    prefix = simulate_net_holdings(
+        path, market_data=prices.iloc[:12], dividends=dividends.iloc[:12], dividend_pay_lag_days=pay_lag
+    )
+
+    assert prefix.last_rebalance < 12  # there was a warm-up rebalance
+    assert (prefix.receivable > 0) is (pay_lag == 1)
+    _assert_identical_holdings(snapshot, prefix)
+    _assert_identical_holdings(full, simulate_net_holdings(path, **data))
+    assert full.lots != snapshot.lots  # later trades did not leak into the snapshot
+
+
+@pytest.mark.parametrize("row", [-1, 5])
+def test_snapshot_row_must_be_in_the_data(tmp_path, prices, row):
+    path = _write_config(tmp_path / "settings.yaml")
+    with pytest.raises(ValueError, match="snapshot_at"):
+        _simulate_net_holdings_with_snapshot(path, DRAG_SETTINGS_PATH, snapshot_at=row, market_data=prices)
+
+
+def test_duplicate_dividend_dates_raise(tmp_path, prices):
+    path = _write_config(tmp_path / "settings.yaml", inflow_frequency="monthly")
+    dividends = pd.DataFrame({"AAA": [2.0, 3.0], "BBB": [0.0, 0.0]}, index=prices.index[[2, 2]])
+    with pytest.raises(ValueError, match="unique"):
+        simulate_net_holdings(path, market_data=prices, dividends=dividends)
+
+
+def test_dividend_dates_outside_the_price_index_are_ignored(tmp_path, prices):
+    path = _write_config(tmp_path / "settings.yaml", inflow_frequency="monthly")
+    outside = pd.to_datetime(["2023-12-29", "2024-02-15", "2024-02-15", "2024-06-03"])  # one is repeated
+    dividends = pd.DataFrame({"AAA": [5.0] * 4, "BBB": [5.0] * 4}, index=outside)
+    _assert_identical_holdings(
+        simulate_net_holdings(path, market_data=prices, dividends=dividends),
+        simulate_net_holdings(path, market_data=prices),
+    )
