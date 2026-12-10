@@ -17,6 +17,7 @@ from strategies.rl_ppo import (
     BestModelSaver,
     EpisodeValidationCallback,
     Hyperparameters,
+    TrainingLog,
     ValidationResult,
     build_model,
     evaluate,
@@ -492,6 +493,34 @@ def test_validation_uses_frozen_copies_of_the_training_statistics(setup):
     assert train_env.ret_rms.count == returns_before.count
 
 
+# Training log
+
+
+def test_log_folder_is_named_after_the_utc_start_time(tmp_path, monkeypatch):
+    local_time = NOON.astimezone(timezone(timedelta(hours=8)))
+    monkeypatch.setattr(rl_ppo, "_utc_now", lambda: local_time)
+    log = TrainingLog(tmp_path / "logs")
+    assert log.path == tmp_path / "logs" / "2026-01-02_12-34-56" / "training.log"
+    assert log.path.read_text(encoding="utf-8") == ""
+
+
+def test_runs_starting_in_the_same_second_get_separate_logs(tmp_path, monkeypatch):
+    monkeypatch.setattr(rl_ppo, "_utc_now", lambda: NOON)
+    assert TrainingLog(tmp_path).path != TrainingLog(tmp_path).path
+
+
+def test_log_records_the_score_and_the_time_since_the_previous_validation(tmp_path, monkeypatch):
+    clock = iter([100.0, 112.5, 142.5])  # start, first validation, second validation
+    monkeypatch.setattr(rl_ppo.time, "perf_counter", lambda: next(clock))
+    log = TrainingLog(tmp_path)
+    log.record(-0.25)
+    log.record(0.5)
+    assert log.path.read_text(encoding="utf-8").splitlines() == [
+        "validation_score=-0.250000 elapsed_seconds=12.50",
+        "validation_score=+0.500000 elapsed_seconds=30.00",
+    ]
+
+
 # Interruption, through the real training loop
 
 
@@ -511,12 +540,17 @@ def interrupt_on_validation(monkeypatch, number):
 def test_interrupt_after_a_validation_keeps_the_best_model(loader, tmp_path, monkeypatch):
     interrupt_on_validation(monkeypatch, 2)
     outcome = train(
-        models_dir=tmp_path,
+        models_dir=tmp_path / "models",
+        logs_dir=tmp_path / "logs",
         loader=loader,
         overrides={**SMALL, "n_steps": 64, "min_episodes": 1, "validation_frequency": 1, "max_episodes": 5},
     )
     assert outcome.stop_reason == "interrupted"
-    assert list(tmp_path.iterdir()) == [outcome.path]
+    assert list((tmp_path / "models").iterdir()) == [outcome.path]
+    # Only the validation that completed is logged.
+    (log,) = (tmp_path / "logs").glob("*/training.log")
+    (line,) = log.read_text(encoding="utf-8").splitlines()
+    assert line.startswith(f"validation_score={outcome.best.score:+.6f} elapsed_seconds=")
     metadata = json.loads((outcome.path / "metadata.json").read_text(encoding="utf-8"))
     assert metadata["stop_reason"] == "interrupted"
 
@@ -525,11 +559,15 @@ def test_interrupt_before_any_validation_saves_nothing(loader, tmp_path, monkeyp
     interrupt_on_validation(monkeypatch, 1)
     outcome = train(
         models_dir=tmp_path / "models",
+        logs_dir=tmp_path / "logs",
         loader=loader,
         overrides={**SMALL, "n_steps": 64, "min_episodes": 1, "max_episodes": 5},
     )
     assert outcome is None
     assert not (tmp_path / "models").exists()
+    # The log is created when training starts, before any validation.
+    (log,) = (tmp_path / "logs").glob("*/training.log")
+    assert log.read_text(encoding="utf-8") == ""
 
 
 # 9. End to end
@@ -538,7 +576,8 @@ def test_interrupt_before_any_validation_saves_nothing(loader, tmp_path, monkeyp
 @pytest.mark.slow
 def test_train_end_to_end(loader, tmp_path):
     outcome = train(
-        models_dir=tmp_path,
+        models_dir=tmp_path / "models",
+        logs_dir=tmp_path / "logs",
         loader=loader,
         overrides={
             "max_episodes": 6,
@@ -551,7 +590,7 @@ def test_train_end_to_end(loader, tmp_path):
         },
     )
     assert outcome.stop_reason in ("early_stopping", "max_episodes")
-    assert list(tmp_path.iterdir()) == [outcome.path]
+    assert list((tmp_path / "models").iterdir()) == [outcome.path]
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(_\d+)?", outcome.path.name)
     assert {path.name for path in outcome.path.iterdir()} == SAVED_FILES
     model, normalizer = load_frozen(outcome.path, DummyVecEnv([make_env(loader, "val")]))

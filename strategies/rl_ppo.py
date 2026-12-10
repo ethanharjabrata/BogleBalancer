@@ -2,7 +2,8 @@
 
 Market, trading, reward and observation logic all live in the environment. This module only runs the
 training loop, scores the frozen policy on the validation split, decides when to stop and saves the best
-model of the run to ``models/{datetime}``. The held-out final split is never read here.
+model of the run to ``models/{datetime}``. Each validation score is also appended to
+``training_logs/{run start}/training.log``. The held-out final split is never read here.
 
 Run with ``uv run python -m strategies.rl_ppo``.
 """
@@ -49,6 +50,8 @@ from utils.scoring_funcs.scoring_funcs import CONFIG_PATH as SCORING_CONFIG_PATH
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODELS_DIR = REPO_ROOT / "models"
+LOGS_DIR = REPO_ROOT / "training_logs"
+LOG_FILE = "training.log"
 MODEL_FILE = "model.zip"
 NORMALIZER_FILE = "vecnormalize.pkl"
 METADATA_FILE = "metadata.json"
@@ -415,17 +418,17 @@ def run_metadata(config: RLConfig, settings_path: Path | str = SETTINGS_PATH) ->
     }
 
 
-def _create_folder(models_dir: Path, evaluated_at: datetime) -> Path:
-    """Create ``models_dir/{UTC time}``, adding ``_1``, ``_2``, ... rather than reusing a folder."""
-    models_dir.mkdir(parents=True, exist_ok=True)
-    name = evaluated_at.astimezone(UTC).strftime(FOLDER_FORMAT)
-    folder, suffix = models_dir / name, 0
+def _create_folder(parent: Path, timestamp: datetime) -> Path:
+    """Create ``parent/{UTC time}``, adding ``_1``, ``_2``, ... rather than reusing a folder."""
+    parent.mkdir(parents=True, exist_ok=True)
+    name = timestamp.astimezone(UTC).strftime(FOLDER_FORMAT)
+    folder, suffix = parent / name, 0
     while True:
         try:
             folder.mkdir(exist_ok=False)
         except FileExistsError:
             suffix += 1
-            folder = models_dir / f"{name}_{suffix}"
+            folder = parent / f"{name}_{suffix}"
         else:
             return folder
 
@@ -520,6 +523,28 @@ def load_frozen(path: Path | str, venv: VecEnv | None = None) -> tuple[PPO, VecN
     return model, normalizer
 
 
+# Training log
+
+
+class TrainingLog:
+    """``logs_dir/{UTC run start}/training.log``, with one line per validation run.
+
+    ``elapsed_seconds`` is measured from the previous line, or from the creation of the log for the first.
+    """
+
+    def __init__(self, logs_dir: Path | str) -> None:
+        self._last = time.perf_counter()
+        self.path = _create_folder(Path(logs_dir), _utc_now()) / LOG_FILE
+        self.path.touch()
+
+    def record(self, score: float) -> None:
+        now = time.perf_counter()
+        # Reopened for every line, so the file is up to date while training is still running.
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write(f"validation_score={score:+.6f} elapsed_seconds={now - self._last:.2f}\n")
+        self._last = now
+
+
 # Training
 
 
@@ -536,13 +561,16 @@ def train(
     loader: DataLoader | None = None,
     overrides: Mapping[str, Any] | None = None,
     verbose: int = 0,
+    logs_dir: Path | str = LOGS_DIR,
 ) -> TrainResult | None:
     """Train until early stopping or ``max_episodes``. Returns ``None`` if no model was saved.
 
     Ctrl+C ends the run cleanly and keeps the best model saved so far.
     """
     config = load_rl_config(settings_path, overrides)
+    training_log = TrainingLog(logs_dir)
     logger.info("Starting PPO training with %s", config)
+    logger.info("Logging validation runs to %s", training_log.path)
     if loader is None:
         baseline = load_settings(settings_path)["baseline"]
         loader = DataLoader((baseline["us_equities_ticker"], baseline["us_bonds_ticker"]))
@@ -552,9 +580,15 @@ def train(
     try:
         val_env = make_val_env(loader, config, settings_path)
         model = build_model(train_env, config, verbose)
+
+        def validate(episodes: int) -> ValidationResult:
+            result = validate_policy(model, train_env, val_env, episodes)
+            training_log.record(result.score)
+            return result
+
         callback = EpisodeValidationCallback(
             config,
-            validate=lambda episodes: validate_policy(model, train_env, val_env, episodes),
+            validate=validate,
             on_improvement=lambda result, history: saver.save(model, train_env, result, history),
         )
         # An upper bound with slack: the callback counts episodes and always stops training first.
@@ -592,14 +626,17 @@ def main(argv: list[str] | None = None) -> None:
     for flag in ("--max-episodes", "--min-episodes", "--validation-frequency", "--patience", "--n-envs"):
         parser.add_argument(flag, type=int, help="override the value in strategies/settings.yaml")
     parser.add_argument("--models-dir", type=Path, default=MODELS_DIR, help="where to save the model")
+    parser.add_argument("--logs-dir", type=Path, default=LOGS_DIR, help="where to write the training log")
     parser.add_argument("--verbose", action="store_true", help="also print Stable-Baselines3's training log")
     args = vars(parser.parse_args(argv))
-    models_dir, verbose = args.pop("models_dir"), int(args.pop("verbose"))
+    models_dir, logs_dir = args.pop("models_dir"), args.pop("logs_dir")
+    verbose = int(args.pop("verbose"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     train(
         models_dir=models_dir,
         overrides={key: value for key, value in args.items() if value is not None},
         verbose=verbose,
+        logs_dir=logs_dir,
     )
 
 
