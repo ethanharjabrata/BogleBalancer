@@ -37,21 +37,21 @@ def test_history_shares_the_warmup_and_matches_the_agent(trained, loader):  # no
     assert np.isfinite(frame["all_equity_value"]).all()
 
 
-def test_all_new_cash_buys_equity_and_nothing_is_sold(loader):
+def test_bonds_are_sold_at_once_and_everything_goes_into_equity(loader):
     env = PortfolioEnv.from_evaluation(loader.validation_data(WARMUP_MONTHS))
     env.reset()
     equity, bonds = env._state.shares.copy()
-    assert bonds > 0  # the warm-up bought some, and they must be kept
+    assert bonds > 0  # the warm-up bought some
 
-    done = False
+    first, done = True, False
     while not done:
         result = env.step(script.ALL_EQUITY_ACTION)
         shares = env._state.shares
-        assert shares[1] == bonds  # no bonds bought or sold
-        assert shares[0] > equity  # the contribution and dividends went into equity
+        assert shares[1] == pytest.approx(0, abs=1e-9)
+        assert shares[0] > equity
         assert env._state.cash == pytest.approx(0, abs=1e-6)
-        assert not result.rebalanced
-        equity, done = shares[0], result.done
+        assert result.rebalanced == first  # the only sale is the first one
+        equity, first, done = shares[0], False, result.done
 
 
 def test_all_equity_values_cover_the_episode(loader):

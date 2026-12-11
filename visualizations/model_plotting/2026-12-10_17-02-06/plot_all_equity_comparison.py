@@ -1,7 +1,7 @@
 """Plot the value of ``models/2026-12-10_17-02-06`` against a 100% equity strategy over its validation period.
 
-Both start from the same baseline warm-up year. After it, the 100% equity strategy puts every contribution and
-dividend into equities and never sells, so it keeps the bonds bought during the warm-up.
+Both start from the same baseline warm-up year. After it, the 100% equity strategy sells all the bonds bought
+during the warm-up and puts everything, including every later contribution and dividend, into equities.
 
 Run from the repository root with
 ``.venv/Scripts/python.exe visualizations/model_plotting/2026-12-10_17-02-06/plot_all_equity_comparison.py``.
@@ -25,8 +25,8 @@ from utils.model_plotting.model_plotting import _read_metadata, portfolio_value_
 from utils.portfolio_env.portfolio_env import WARMUP_MONTHS, PortfolioEnv
 
 MODEL_DIR = REPO_ROOT / "models" / OUTPUT_DIR.name
-# Equity target 1 sends all new cash to equities; hold = 1 means nothing is ever sold.
-ALL_EQUITY_ACTION = np.array([1.0, 1.0])
+# Equity target 1 sends all new cash to equities; hold = 0 rebalances, which sells any bonds held.
+ALL_EQUITY_ACTION = np.array([1.0, 0.0])
 WARMUP_COLOR = "#8a8a8a"
 AGENT_COLOR = "#2a78d6"  # blue, as in the portfolio value plot
 ALL_EQUITY_COLOR = "#eb6834"  # orange
@@ -91,7 +91,7 @@ def plot_comparison(frame: pd.DataFrame, output_path: Path | str) -> None:
         color=ALL_EQUITY_COLOR,
         linewidth=2,
         linestyle="--",
-        label="100% equity inflows",
+        label="100% equity",
     )
     axes.axvline(warmup.index[-1], color=WARMUP_COLOR, linewidth=1, linestyle=":")
 
