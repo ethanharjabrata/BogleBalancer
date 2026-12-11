@@ -623,7 +623,7 @@ def train(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train the PPO rebalancing agent.")
-    for flag in ("--max-episodes", "--min-episodes", "--validation-frequency", "--patience", "--n-envs"):
+    for flag in ("--max-episodes", "--min-episodes", "--validation-frequency", "--patience", "--n-envs", "--random-seed"):
         parser.add_argument(flag, type=int, help="override the value in strategies/settings.yaml")
     parser.add_argument("--models-dir", type=Path, default=MODELS_DIR, help="where to save the model")
     parser.add_argument("--logs-dir", type=Path, default=LOGS_DIR, help="where to write the training log")
