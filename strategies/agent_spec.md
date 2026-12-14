@@ -5,7 +5,7 @@ Length: 120 steps (10 years)
 Scoring func (per step): 
 MDD_t is the maximum drawtime at time t
 MDD_t = max(MDD_{t-1}, 1 - V_t / peak_t)
-reward_t = log ratio of(per-step IRR (of whole portfolio + the new cash that came in) vs (same period performance of the baseline strategy)) -  μ · (MDD_t - MDD_{t-1}) - μ · (trailing 12 month volatility)
+reward_t = μ_1 · (log ratio of(per-step IRR (of whole portfolio + the new cash that came in) vs (same period performance of the baseline strategy))) -  μ_2 · (MDD_t - MDD_{t-1}) - μ_3 · (trailing 12 month volatility)
 
 
 State:
