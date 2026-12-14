@@ -60,9 +60,21 @@ Computed with `visualizations/model_plotting/2026-12-10_17-02-06/summary_statist
 | Beta | 0.99 | 0.78 | 1.03 |
 | Final portfolio value | $104,069 | $98,588 | $104,806 |
 
+The agent only beats the baseline on final value, and on the return that follows from it. On every risk measure the baseline is better:
+
+* Its beta is lower (0.78 vs 0.99), which would help in a downturn.
+* Its max drawdown is shallower (−11.42% vs −14.35%).
+* Its volatility is lower (9.61% vs 12.06%).
+* As a result, its Sharpe ratio is higher (0.82 vs 0.79).
+
+The agent's lead in final value is likely an artifact of a poorly designed reward function that overprioritizes raw price outperformance, rather than risk-adjusted performance.
+
 ## Takeaway
 
-The agent's edge over the baseline appears to come from taking on more equity exposure during a rising market, not from skilful rebalancing. These results are preliminary:
+The agent's edge over the baseline appears to come from taking on more equity exposure during a rising market, not from skilful rebalancing. It is better only in final value and worse on every risk measure, so we can reject the hypothesis that, in its current form, the RL policy can beat the Boglehead baseline. 
+
+## Caveat 
+These results are preliminary:
 
 * They come from a single training run and a single five-year period.
 * The validation period was also used for early stopping and model selection, so this is not a held-out test.
