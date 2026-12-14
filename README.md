@@ -17,6 +17,9 @@ Can the agent autonomously determine optimal portfolio weights and dynamically s
 
 This is not a current objective, as there is no contiguous 40-year timeframe of held-out testing data to evaluate it on. It remains an extreme stretch goal for when I figure out a way to model a bond fund's performance that mimics something like VBMFX.
 
+## Latest Report
+See [reports/preliminary_results.md](reports/preliminary_results.md) for the latest results.
+
 ## Model Specification
 Each episode is 120 monthly steps (10 years), with a new cash contribution every month.
 
