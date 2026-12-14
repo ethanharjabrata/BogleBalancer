@@ -68,30 +68,3 @@ def test_threshold_and_invalid_market_data(config, prices):
     with pytest.raises(ValueError, match="Unsupported inflow frequency"):
         simulate_baseline(path, rebalance_threshold=99, market_data=prices)
 
-
-@pytest.mark.overly_specific
-def test_q2_irr_with_explicit_rebalance_threshold():
-    from examples.baseline import BASELINE_SETTINGS_PATH, load_summary_settings
-
-    settings = load_settings(BASELINE_SETTINGS_PATH)
-    baseline = settings["baseline"]
-    inflows = settings["inflows"]
-    prices, dividends = load_market_data(
-        (baseline["us_equities_ticker"], baseline["us_bonds_ticker"]),
-        settings["timeframe"]["start_year"],
-        settings["timeframe"]["end_year"],
-    )
-    _, net = simulate_baseline(
-        BASELINE_SETTINGS_PATH,
-        rebalance_threshold=0.1,
-        market_data=prices,
-        dividends=dividends,
-    )
-    metrics = compute_portfolio_metrics(
-        net,
-        prices=prices,
-        settings=load_summary_settings(),
-        inflow_value=inflows["value"],
-        inflow_frequency=inflows["frequency"],
-    )
-    assert metrics["Yearly IRR Q2"] == pytest.approx(0.11416056237280305, rel=1e-12)

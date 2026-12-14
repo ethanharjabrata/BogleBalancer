@@ -44,6 +44,22 @@ The actual weight moves much less than the target. The agent chose to hold in 57
 
 The validation years were a bull run, so 100% equity is probably the best strategy available for this period. The agent is unable to beat it. It follows it almost exactly and finishes slightly behind.
 
+## 4. Summary statistics
+
+Computed with `visualizations/model_plotting/2026-12-10_17-02-06/summary_statistics.py` over 2015–2019. The 2014 warm-up is treated as a single lump sum at the end of 2014, followed by the $1,000 monthly contributions. Statistics use monthly data. Contributions are removed from the returns behind volatility, Sharpe ratio and beta. The beta benchmark is the VTSMX total return and the risk-free rate is the VFISX total return.
+
+| Statistic | Agent | Baseline | 100% equity |
+| --- | ---: | ---: | ---: |
+| Annualized IRR (cash-flow adjusted) | 12.44% | 10.54% | 12.68% |
+| Yearly IRR, Q1 | −1.10% | −0.39% | −0.38% |
+| Yearly IRR, median | 13.26% | 10.57% | 13.64% |
+| Yearly IRR, Q3 | 21.23% | 17.00% | 21.22% |
+| Annualized volatility | 12.06% | 9.61% | 12.56% |
+| Sharpe ratio | 0.79 | 0.82 | 0.79 |
+| Max drawdown | −14.35% | −11.42% | −14.54% |
+| Beta | 0.99 | 0.78 | 1.03 |
+| Final portfolio value | $104,069 | $98,588 | $104,806 |
+
 ## Takeaway
 
 The agent's edge over the baseline appears to come from taking on more equity exposure during a rising market, not from skilful rebalancing. These results are preliminary:

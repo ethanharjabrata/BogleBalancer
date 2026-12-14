@@ -40,14 +40,14 @@ def compute_portfolio_metrics(
     Returns:
     --------
     dict containing annualized return, yearly IRR quartiles, Volatility,
-    Sharpe Ratio, Max Drawdown, and Beta. When cash flows are supplied, Max
-    Drawdown is measured on returns with those flows removed.
+    Sharpe Ratio, Max Drawdown, and Beta. When cash flows are supplied, Volatility,
+    Sharpe, Max Drawdown and Beta are measured on returns with those flows removed.
     """
     settings = settings or {}
 
     portfolio_history = portfolio_history.sort_index().dropna()
     dates = portfolio_history.index
-    port_returns = portfolio_history.pct_change().dropna()
+    port_returns = portfolio_history.pct_change().dropna()  # replaced below once cash flows are known
 
     regular_inflows = None
     if (inflow_value is None) != (inflow_frequency is None):
@@ -59,6 +59,10 @@ def compute_portfolio_metrics(
             raise ValueError("inflow_value must be a non-negative finite number")
         regular_inflows = _regular_inflows(dates, float(inflow_value), inflow_frequency)
     return_cash_flows = cash_flows if cash_flows is not None else regular_inflows
+
+    if return_cash_flows is not None:
+        # Remove contributions so volatility, Sharpe and beta reflect investment returns only.
+        port_returns = _flow_adjusted_index(portfolio_history, return_cash_flows).pct_change().dropna()
 
     # 1. Risk-Free Rate Handling
     rf_rate = 0.0

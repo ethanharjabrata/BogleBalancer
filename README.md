@@ -44,6 +44,8 @@ $$MDD_t = \max\left(MDD_{t-1},\ 1 - \frac{V_t}{peak_t}\right)$$
 * $IRR^{baseline}_t$ is the performance of the baseline strategy over the same month.
 * $MDD_t$ is the maximum drawdown up to time $t$, where $V_t$ is the portfolio value and $peak_t$ its running peak.
 * $\mu$ is the weight of the drawdown penalty.
-
+## Test Year Backtests to date
+**0**
+*The above number is a tally to track how many times I have evaluated the RL agent's performance on my truly held out test years from 2020-2025. As this number increases the greater the risk of the test summary statistics becoming an overconfident evaluation of the model under genuine inference conditions*
 ## Disclaimer
 *This repository is strictly for academic research and experimental simulation. It does not constitute financial advice. Machine learning models trained on historical financial data can overfit, fail on out-of-distribution events, and generate unintended trading behaviors.*
